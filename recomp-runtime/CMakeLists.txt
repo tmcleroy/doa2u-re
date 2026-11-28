@@ -134,6 +134,14 @@ if(WIN32 AND NOT RECOMP_WINDOWS_SDL_GPU)
 else()
     set(RECOMP_D3D11_PRESENTER OFF)
 endif()
+# With the SDL_GPU presenter, a Windows build can carry Direct3D 11's too, drawing into SDL's window: the player
+# picks one (RECOMP_D3D_RENDERER=d3d11, d3d_presenter_dual.cpp), Vulkan when it is not asked for or fails.
+option(RECOMP_WINDOWS_D3D11 "Windows with the SDL_GPU presenter: Direct3D 11's beside it, chosen at run time" ON)
+if(WIN32 AND RECOMP_WINDOWS_SDL_GPU AND RECOMP_WINDOWS_D3D11)
+    set(RECOMP_DUAL_PRESENTER ON)
+else()
+    set(RECOMP_DUAL_PRESENTER OFF)
+endif()
 
 # Dear ImGui draws the runtime's overlay text (the free camera's panel) over
 # the game through the presenter (Direct3D 11 on Windows, SDL_GPU elsewhere);
@@ -155,6 +163,10 @@ if(WIN32 OR SDL3_FOUND)
     else()
         target_sources(recomp_imgui PRIVATE "${imgui_SOURCE_DIR}/backends/imgui_impl_sdlgpu3.cpp")
         recomp_use_sdl3(recomp_imgui)
+        if(RECOMP_DUAL_PRESENTER)
+            target_sources(recomp_imgui PRIVATE "${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp")
+            target_link_libraries(recomp_imgui PUBLIC d3d11 d3dcompiler)
+        endif()
     endif()
 endif()
 
@@ -362,6 +374,22 @@ else()
     endif()
     recomp_use_sdl3(recomp_d3d_presenter)
     recomp_use_shader_compiler(recomp_d3d_presenter)
+    if(RECOMP_DUAL_PRESENTER)
+        target_sources(recomp_d3d_presenter PRIVATE d3d_presenter_d3d11.cpp overlay_d3d11.cpp d3d_presenter_dual.cpp)
+        target_link_libraries(recomp_d3d_presenter PUBLIC d3d11 d3dcompiler dxgi)
+        # Each presenter's d3d_backend_* under a name of its own, d3d_presenter_dual.cpp's calling them; Direct3D
+        # 11's presenter type renamed too, so the two types' members never share a symbol.
+        set(_backend create submit draw_coverage release_memory destroy set_immediate_present report_draw_textures
+            read_frame show_image poll_visibility)
+        set(_d3d11 RECOMP_D3D11_SDL_WINDOW RecompD3dPresenter=RecompD3d11Presenter)
+        set(_sdlgpu "")
+        foreach(_name IN LISTS _backend)
+            list(APPEND _d3d11 d3d_backend_${_name}=d3d11_backend_${_name})
+            list(APPEND _sdlgpu d3d_backend_${_name}=sdlgpu_backend_${_name})
+        endforeach()
+        set_property(SOURCE d3d_presenter_d3d11.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_d3d11})
+        set_property(SOURCE d3d_presenter_sdl_gpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_sdlgpu})
+    endif()
 endif()
 add_executable(recomp_d3d_presenter_test d3d_presenter_thread_test.cpp xapi_clock.cpp d3d_card_model.c)
 target_link_libraries(recomp_d3d_presenter_test PRIVATE recomp_d3d_presenter)

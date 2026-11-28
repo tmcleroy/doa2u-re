@@ -6,9 +6,18 @@
 #include "input_keyboard_win32.h"
 #include "overlay_d3d11.h"
 #include "screenshot.h"
+#include "d3d_shader_preset.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+
+/* RECOMP_D3D11_SDL_WINDOW: this presenter draws into an SDL window, beside the SDL_GPU presenter in one Windows
+   program (d3d_presenter_dual.cpp picks one as the game starts). SDL then owns the window and its events, as with
+   SDL_GPU: the keyboard, the mouse, full screen and resizing work the same with either. Without it, the presenter
+   makes and pumps a Win32 window of its own (d3d_presenter_thread.cpp runs it on a worker). */
+#ifdef RECOMP_D3D11_SDL_WINDOW
+#include <SDL3/SDL.h>
+#endif
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -242,6 +251,17 @@ struct RecompD3dPresenter {
     HINSTANCE instance = nullptr;
     bool owns_window_class = false;
     HWND window = nullptr;
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    SDL_Window *sdl_window = nullptr;
+    bool cursor_hidden = false;
+    Uint64 mouse_moved_at = 0u;
+    UINT swap_width = 0u, swap_height = 0u;   // the swap chain's size: the window's, in pixels
+    ID3D11Texture2D *output_texture = nullptr; // (vrr_target_view's: the frame as the window shows it, main size)
+    ID3D11Texture2D *image_texture = nullptr; // show_image's picture
+    ID3D11ShaderResourceView *image_view = nullptr;
+    uint32_t image_width = 0u, image_height = 0u;
+    unsigned shader_generation = 0u;
+#endif
     bool close_requested = false;
     bool widescreen = false;
     float scale = 1.0f;         // RECOMP_D3D_SCALE: main target height multiplier
@@ -270,6 +290,7 @@ struct RecompD3dPresenter {
     ID3D11VertexShader *vrr_vs = nullptr;
     ID3D11PixelShader *vrr_ps = nullptr;
     ID3D11SamplerState *vrr_sampler = nullptr;
+    ID3D11Buffer *vrr_constants = nullptr;   // the scale pass's source rectangle (UVs)
     ID3D11VertexShader *gamma_vertex_shader = nullptr;
     ID3D11PixelShader *gamma_pixel_shader = nullptr;
     ID3D11Buffer *gamma_buffer = nullptr;
@@ -405,6 +426,11 @@ bool immediatePresent(const RecompD3dPresenter *presenter)
 
 bool vrrScaled(const RecompD3dPresenter *presenter)
 {
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    // (with SDL's window: always, placed in the window-sized swap chain at the guest aspect, as SDL_GPU does)
+    (void)presenter;
+    return true;
+#endif
     return presenter->vrr &&
         (mainWidth(presenter) != presentClientWidth(presenter, windowHeight(presenter)) ||
          mainHeight(presenter) != windowHeight(presenter));
@@ -473,6 +499,12 @@ void releaseGraphics(RecompD3dPresenter *presenter)
     releaseCom(presenter->vrr_vs);
     releaseCom(presenter->vrr_ps);
     releaseCom(presenter->vrr_sampler);
+    releaseCom(presenter->vrr_constants);
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    releaseCom(presenter->output_texture);
+    releaseCom(presenter->image_view);
+    releaseCom(presenter->image_texture);
+#endif
     releaseCom(presenter->gamma_vertex_shader);
     releaseCom(presenter->gamma_pixel_shader);
     releaseCom(presenter->gamma_buffer);
@@ -558,9 +590,14 @@ void releasePresenter(RecompD3dPresenter *presenter)
         std::fclose(presenter->present_log);
         presenter->present_log = nullptr;
     }
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    if (presenter->sdl_window != nullptr) SDL_DestroyWindow(presenter->sdl_window);
+    presenter->sdl_window = nullptr;
+#else
     if (presenter->window != nullptr && IsWindow(presenter->window)) {
         DestroyWindow(presenter->window);
     }
+#endif
     presenter->window = nullptr;
     if (presenter->owns_window_class) {
         UnregisterClassW(kWindowClassName, presenter->instance);
@@ -568,6 +605,67 @@ void releasePresenter(RecompD3dPresenter *presenter)
     }
 }
 
+#ifdef RECOMP_D3D11_SDL_WINDOW
+std::string windowTitle()
+{
+    const char *title = std::getenv("RECOMP_WINDOW_TITLE");
+    return title != nullptr && title[0] != '\0' ? title : "DOA2U Recomp";
+}
+
+bool envFlag(const char *name)
+{
+    const char *value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "0") != 0 && value[0] != '\0';
+}
+
+/* SDL's window, sized and flagged as the SDL_GPU presenter makes its own (d3d_presenter_sdl_gpu.cpp), and its
+   HWND for the swap chain. */
+bool createWindow(RecompD3dPresenter *presenter)
+{
+    const uint32_t main_height = mainHeight(presenter);
+    const uint32_t display_width = presentClientWidth(presenter, main_height);
+    uint32_t window_width = display_width, window_height = main_height;
+    if (const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay())) {
+        // Beyond the screen the swap chain downsamples into a screen-sized window.
+        const uint32_t max_width = static_cast<uint32_t>(mode->w);
+        const uint32_t max_height = static_cast<uint32_t>(mode->h > 80 ? mode->h - 80 : mode->h);
+        const float aspect = static_cast<float>(display_width) / main_height;
+        if (window_width > max_width) {
+            window_width = max_width;
+            window_height = static_cast<uint32_t>(window_width / aspect + 0.5f);
+        }
+        if (window_height > max_height) {
+            window_height = max_height;
+            window_width = static_cast<uint32_t>(window_height * aspect + 0.5f);
+        }
+    }
+    // Steam sets these in Game Mode and on the Deck, where gamescope would only letterbox a window.
+    const bool steam = envFlag("SteamTenfoot") || envFlag("SteamDeck");
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (std::getenv("RECOMP_HEADLESS") != nullptr) flags |= SDL_WINDOW_HIDDEN;
+    else if (steam || envFlag("RECOMP_D3D_FULLSCREEN")) flags |= SDL_WINDOW_FULLSCREEN;
+    std::string title = windowTitle();
+    if (unpacedRun()) title += " (unpaced)";
+    presenter->sdl_window = SDL_CreateWindow(title.c_str(),
+        static_cast<int>(window_width), static_cast<int>(window_height), flags);
+    if (presenter->sdl_window == nullptr) {
+        std::fprintf(stderr, "recomp d3d presenter: window: %s\n", SDL_GetError());
+        return false;
+    }
+    presenter->window = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(presenter->sdl_window),
+        SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    int width = 0, height = 0;
+    if (presenter->window == nullptr || !SDL_GetWindowSizeInPixels(presenter->sdl_window, &width, &height) ||
+        width <= 0 || height <= 0) {
+        std::fprintf(stderr, "recomp d3d presenter: the window has no HWND or size\n");
+        return false;
+    }
+    presenter->swap_width = static_cast<UINT>(width);
+    presenter->swap_height = static_cast<UINT>(height);
+    presenter->mouse_moved_at = SDL_GetTicks();
+    return true;
+}
+#else
 bool createWindow(RecompD3dPresenter *presenter)
 {
     WNDCLASSEXW window_class{};
@@ -629,6 +727,7 @@ bool createWindow(RecompD3dPresenter *presenter)
         client_rect.bottom - client_rect.top ==
             static_cast<LONG>(windowHeight(presenter));
 }
+#endif
 
 HRESULT createDeviceWithDriver(
     RecompD3dPresenter *presenter,
@@ -643,10 +742,15 @@ HRESULT createDeviceWithDriver(
     };
     D3D_FEATURE_LEVEL selected_feature_level{};
 
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    swap_chain_desc.BufferDesc.Width = presenter->swap_width;
+    swap_chain_desc.BufferDesc.Height = presenter->swap_height;
+#else
     swap_chain_desc.BufferDesc.Width = vrrScaled(presenter)
         ? presentClientWidth(presenter, windowHeight(presenter)) : mainWidth(presenter);
     swap_chain_desc.BufferDesc.Height = vrrScaled(presenter)
         ? windowHeight(presenter) : mainHeight(presenter);
+#endif
     swap_chain_desc.BufferDesc.RefreshRate.Numerator = 0u;
     swap_chain_desc.BufferDesc.RefreshRate.Denominator = 1u;
     swap_chain_desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -674,6 +778,16 @@ HRESULT createDeviceWithDriver(
         &presenter->device,
         &selected_feature_level,
         &presenter->context);
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    // SDL switches full screen (Alt+Enter, F11) and sizes the window; DXGI's own Alt+Enter would fight it.
+    if (SUCCEEDED(result)) {
+        IDXGIFactory *factory = nullptr;
+        if (SUCCEEDED(presenter->swap_chain->GetParent(IID_PPV_ARGS(&factory)))) {
+            factory->MakeWindowAssociation(presenter->window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+            factory->Release();
+        }
+    }
+#endif
     // Flip chains use the per-chain limit; immediate presents retain the default.
     if (SUCCEEDED(result) && !immediate) {
         IDXGISwapChain2 *chain = nullptr;
@@ -770,13 +884,23 @@ HRESULT createGraphics(RecompD3dPresenter *presenter)
             output, nullptr, &presenter->vrr_target_view);
         if (SUCCEEDED(result)) result = presenter->device->CreateShaderResourceView(
             output, nullptr, &presenter->vrr_source);
+#ifdef RECOMP_D3D11_SDL_WINDOW
+        if (SUCCEEDED(result)) {
+            presenter->output_texture = output;
+            output->AddRef();
+        }
+#endif
         releaseCom(output);
+        // (source: the part of the picture shown, in UVs: offset, size; the crop and fill leave the rest out)
         static const char shader[] =
             "Texture2D pixels : register(t0);\n"
             "SamplerState bilinear : register(s0);\n"
+            "cbuffer shown : register(b0) { float4 source; };\n"
             "float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {\n"
             " uv = float2((id << 1) & 2, id & 2);\n"
-            " return float4(uv * float2(2,-2) + float2(-1,1), 0, 1); }\n"
+            " float4 position = float4(uv * float2(2,-2) + float2(-1,1), 0, 1);\n"
+            " uv = source.xy + uv * source.zw;\n"
+            " return position; }\n"
             "float4 ps(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
             " return pixels.SampleLevel(bilinear, uv, 0); }\n";
         ID3DBlob *vertex = nullptr, *pixel = nullptr;
@@ -796,6 +920,13 @@ HRESULT createGraphics(RecompD3dPresenter *presenter)
         sampler.MaxLOD = D3D11_FLOAT32_MAX;
         if (SUCCEEDED(result)) result = presenter->device->CreateSamplerState(
             &sampler, &presenter->vrr_sampler);
+        D3D11_BUFFER_DESC constants{};
+        constants.ByteWidth = 16u;
+        constants.Usage = D3D11_USAGE_DEFAULT;
+        constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        const float whole[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        const D3D11_SUBRESOURCE_DATA initial{whole, 0u, 0u};
+        if (SUCCEEDED(result)) result = presenter->device->CreateBuffer(&constants, &initial, &presenter->vrr_constants);
     }
     releaseCom(back_buffer);
     if (FAILED(result)) {
@@ -2867,6 +2998,149 @@ RecompD3dPresenterError submitDraw(
     return RECOMP_D3D_PRESENTER_OK;
 }
 
+#ifdef RECOMP_D3D11_SDL_WINDOW
+/* The Windows virtual-key code of each key the input host reads; the
+   keyboard model latches presses between guest samples (d3d_presenter_sdl_gpu.cpp's). */
+uint32_t virtualKey(SDL_Scancode code)
+{
+    if (code >= SDL_SCANCODE_A && code <= SDL_SCANCODE_Z) return 'A' + (code - SDL_SCANCODE_A);
+    switch (code) {
+    case SDL_SCANCODE_BACKSPACE: return 0x08u;
+    case SDL_SCANCODE_RETURN: return 0x0du;
+    case SDL_SCANCODE_LEFT: return 0x25u;
+    case SDL_SCANCODE_UP: return 0x26u;
+    case SDL_SCANCODE_RIGHT: return 0x27u;
+    case SDL_SCANCODE_DOWN: return 0x28u;
+    case SDL_SCANCODE_LSHIFT: case SDL_SCANCODE_RSHIFT: return 0x10u;
+    case SDL_SCANCODE_LCTRL: case SDL_SCANCODE_RCTRL: return 0x11u;
+    case SDL_SCANCODE_F1: return 0x70u;
+    case SDL_SCANCODE_F12: return 0x7bu;
+    case SDL_SCANCODE_PERIOD: return 0xbeu;
+    case SDL_SCANCODE_GRAVE: return 0xc0u;
+    case SDL_SCANCODE_BACKSLASH: return 0xdcu;
+    default: return RECOMP_INPUT_KEY_COUNT;
+    }
+}
+
+/* SDL's events, as the SDL_GPU presenter takes them at each present: keys to the input host, F11 full screen,
+   the close button, and the mouse cursor hidden once still 2 s. */
+void pumpEvents(RecompD3dPresenter *presenter)
+{
+    SDL_PumpEvents();
+    SDL_Event event;
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) > 0) {
+        if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && !event.key.repeat) {
+            recomp_input_keyboard_event(virtualKey(event.key.scancode), event.type == SDL_EVENT_KEY_DOWN);
+            recomp_input_scancode_event(event.key.scancode, event.type == SDL_EVENT_KEY_DOWN);
+            if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_F11)
+                SDL_SetWindowFullscreen(presenter->sdl_window,
+                    (SDL_GetWindowFlags(presenter->sdl_window) & SDL_WINDOW_FULLSCREEN) == 0);
+        } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            recomp_input_keyboard_reset();
+        } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.which != SDL_TOUCH_MOUSEID) {
+            presenter->mouse_moved_at = SDL_GetTicks();
+            if (presenter->cursor_hidden) {
+                SDL_ShowCursor();
+                presenter->cursor_hidden = false;
+            }
+        } else if (event.type == SDL_EVENT_QUIT) {
+            presenter->close_requested = true;
+        } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+            (event.window.windowID == 0u || event.window.windowID == SDL_GetWindowID(presenter->sdl_window))) {
+            presenter->close_requested = true;
+        }
+    }
+    if (!presenter->cursor_hidden && SDL_GetTicks() - presenter->mouse_moved_at > 2000u) {
+        SDL_HideCursor();
+        presenter->cursor_hidden = true;
+    }
+}
+
+/* The swap chain follows the window's size in pixels (resized, full screen). */
+bool fitSwapChain(RecompD3dPresenter *presenter)
+{
+    int width = 0, height = 0;
+    if (!SDL_GetWindowSizeInPixels(presenter->sdl_window, &width, &height) || width <= 0 || height <= 0)
+        return true; // (minimized: keep the old size)
+    if (static_cast<UINT>(width) == presenter->swap_width && static_cast<UINT>(height) == presenter->swap_height)
+        return true;
+    presenter->context->OMSetRenderTargets(0u, nullptr, nullptr);
+    presenter->context->ClearState();
+    releaseCom(presenter->present_target_view);
+    presenter->context->Flush();
+    DXGI_SWAP_CHAIN_DESC desc{};
+    presenter->swap_chain->GetDesc(&desc);
+    HRESULT result = presenter->swap_chain->ResizeBuffers(0u, static_cast<UINT>(width), static_cast<UINT>(height),
+        DXGI_FORMAT_UNKNOWN, desc.Flags);
+    ID3D11Texture2D *back_buffer = nullptr;
+    if (SUCCEEDED(result)) result = presenter->swap_chain->GetBuffer(0u, IID_PPV_ARGS(&back_buffer));
+    if (SUCCEEDED(result))
+        result = presenter->device->CreateRenderTargetView(back_buffer, nullptr, &presenter->present_target_view);
+    releaseCom(back_buffer);
+    if (FAILED(result)) {
+        std::fprintf(stderr, "recomp d3d presenter: resize to %dx%d failed hr=0x%08lX\n", width, height,
+            static_cast<unsigned long>(result));
+        return false;
+    }
+    presenter->swap_width = static_cast<UINT>(width);
+    presenter->swap_height = static_cast<UINT>(height);
+    return true;
+}
+
+float shownAspect(const RecompD3dPresenter *presenter)
+{
+    if (presenter->widescreen && recomp_d3d_present_narrow) return 4.0f / 3.0f;
+    return static_cast<float>(presentClientWidth(presenter, mainHeight(presenter))) / mainHeight(presenter);
+}
+
+/* Draws a picture into the window-sized back buffer at the shown aspect, black around it, as SDL_GPU's
+   submitPresent places the game's frames; source is the part shown, in UVs (offset, size). */
+void placeInWindow(RecompD3dPresenter *presenter, ID3D11ShaderResourceView *picture, const float (&source)[4])
+{
+    auto *context = presenter->context;
+    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    context->ClearState();
+    context->ClearRenderTargetView(presenter->present_target_view, black);
+    const float swap_width = static_cast<float>(presenter->swap_width);
+    const float swap_height = static_cast<float>(presenter->swap_height);
+    const float aspect = shownAspect(presenter);
+    float x = 0.0f, y = 0.0f, width = swap_width, height = swap_height;
+    if (swap_width / swap_height > aspect) {
+        width = std::floor(swap_height * aspect + 0.5f);
+        x = std::floor((swap_width - width) / 2.0f);
+    } else {
+        height = std::floor(swap_width / aspect + 0.5f);
+        y = std::floor((swap_height - height) / 2.0f);
+    }
+    context->UpdateSubresource(presenter->vrr_constants, 0u, nullptr, source, 0u, 0u);
+    const D3D11_VIEWPORT viewport = {x, y, width, height, 0.0f, 1.0f};
+    context->RSSetViewports(1u, &viewport);
+    context->OMSetRenderTargets(1u, &presenter->present_target_view, nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(presenter->vrr_vs, nullptr, 0u);
+    context->VSSetConstantBuffers(0u, 1u, &presenter->vrr_constants);
+    context->PSSetShader(presenter->vrr_ps, nullptr, 0u);
+    context->PSSetSamplers(0u, 1u, &presenter->vrr_sampler);
+    context->PSSetShaderResources(0u, 1u, &picture);
+    context->Draw(3u, 0u);
+    context->ClearState();
+}
+
+/* The Shader feature's RetroArch presets are drawn by the SDL_GPU presenter alone: one asked for is reported as
+   not drawing (recomp_d3d_shader_state -1), and the picture is shown as it is. */
+void reportShaderPreset(RecompD3dPresenter *presenter)
+{
+    unsigned generation = 0u;
+    const std::string preset = recomp_d3d_shader_preset(generation);
+    if (generation == presenter->shader_generation) return;
+    presenter->shader_generation = generation;
+    if (!preset.empty())
+        std::fprintf(stderr, "recomp shader preset %s: not drawn by Direct3D 11 (Vulkan draws presets)\n",
+            preset.c_str());
+    recomp_d3d_shader_report(preset.empty() ? 0 : -1);
+}
+#endif
+
 bool pumpMessages()
 {
     MSG message{};
@@ -3239,7 +3513,9 @@ void runSmaa(RecompD3dPresenter *presenter, ID3D11ShaderResourceView *color,
     }
 }
 
-bool renderOutput(RecompD3dPresenter *presenter, ID3D11RenderTargetView *output)
+/* kept: the frame last shown (previous_frame) instead of the guest buffer, for a Swap that leaves the front
+   buffer alone. */
+bool renderOutput(RecompD3dPresenter *presenter, ID3D11RenderTargetView *output, bool kept = false)
 {
     if (output == nullptr) return false;
     auto *context = presenter->context;
@@ -3251,7 +3527,8 @@ bool renderOutput(RecompD3dPresenter *presenter, ID3D11RenderTargetView *output)
     if (!presenter->gamma_enabled && !presenter->smaa) {
         ID3D11Resource *target = nullptr;
         output->GetResource(&target);
-        copyGuestBuffer(presenter, target);
+        if (kept) context->CopySubresourceRegion(target, 0u, 0u, 0u, 0u, presenter->previous_frame, 0u, nullptr);
+        else copyGuestBuffer(presenter, target);
         releaseCom(target);
         return true;
     }
@@ -3260,7 +3537,8 @@ bool renderOutput(RecompD3dPresenter *presenter, ID3D11RenderTargetView *output)
     desc.linear = true;
     desc.width = presenter->config.width;
     desc.height = presenter->config.height;
-    ID3D11ShaderResourceView *source = lookupBackBufferTexture(presenter, desc);
+    ID3D11ShaderResourceView *source = kept ? presenter->previous_frame_sample
+        : lookupBackBufferTexture(presenter, desc);
     if (source == nullptr) return false;
     if (presenter->smaa) {
         runSmaa(presenter, source,
@@ -3337,7 +3615,13 @@ void recordFrameStatistics(RecompD3dPresenter *presenter,
 void saveScreenshot(RecompD3dPresenter *presenter)
 {
     ID3D11Texture2D *back_buffer = nullptr;
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    // (the frame as shown, at its own size, without the window's black bars: as the SDL_GPU presenter saves it)
+    back_buffer = presenter->output_texture;
+    if (back_buffer != nullptr) back_buffer->AddRef();
+#else
     presenter->swap_chain->GetBuffer(0u, IID_PPV_ARGS(&back_buffer));
+#endif
     bool saved = false;
     if (back_buffer == nullptr) {
         std::fprintf(stderr, "recomp screenshot: could not read the back buffer\n");
@@ -3373,8 +3657,19 @@ RecompD3dPresenterError submitPresent(
     if (present.effective_flags != 5u || present.swap_counter == 0u) {
         return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
     }
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    pumpEvents(presenter);
+    if (presenter->close_requested) return RECOMP_D3D_PRESENTER_CLOSED;
+    if (!fitSwapChain(presenter)) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    reportShaderPreset(presenter);
+    // (a Swap that leaves the front buffer alone: the frame last shown, kept for front-buffer reads, again)
+    const bool kept = present.keep_shown && presenter->previous_frame != nullptr;
+#else
+    constexpr bool kept = false;
+#endif
     /* Three distinct conditions used to collapse into one HOST_FAILURE code,
        so a stop here named the symptom and not the cause. Name each one. */
+#ifndef RECOMP_D3D11_SDL_WINDOW
     {
         const bool pumped = pumpMessages();
         if (pumped && presenter->close_requested) {
@@ -3394,15 +3689,24 @@ RecompD3dPresenterError submitPresent(
             return RECOMP_D3D_PRESENTER_HOST_FAILURE;
         }
     }
+#endif
 
     /* SyncInterval, not the flag, is what paces a present. Passing 0 here
        unconditionally meant the throttled path was never actually throttled:
        every frame was retired immediately and only the blocking behaviour
        changed. Pace to one refresh unless immediate presenting is asked for. */
     if (!renderOutput(presenter, presenter->vrr_target_view != nullptr
-            ? presenter->vrr_target_view : presenter->present_target_view)) {
+            ? presenter->vrr_target_view : presenter->present_target_view, kept)) {
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    {
+        // The window keeps the guest aspect, the crop and fill leaving out a share of the picture's edges.
+        const float crop = recomp_d3d_present_crop, fill = recomp_d3d_present_fill;
+        const float source[4] = {crop, crop + fill, 1.0f - 2.0f * crop, 1.0f - 2.0f * (crop + fill)};
+        placeInWindow(presenter, presenter->vrr_source, source);
+    }
+#else
     if (presenter->vrr_target_view != nullptr) {
         auto *context = presenter->context;
         D3D11_TEXTURE2D_DESC window{};
@@ -3420,10 +3724,12 @@ RecompD3dPresenterError submitPresent(
         context->VSSetShader(presenter->vrr_vs, nullptr, 0u);
         context->PSSetShader(presenter->vrr_ps, nullptr, 0u);
         context->PSSetSamplers(0u, 1u, &presenter->vrr_sampler);
+        context->VSSetConstantBuffers(0u, 1u, &presenter->vrr_constants);
         context->PSSetShaderResources(0u, 1u, &presenter->vrr_source);
         context->Draw(3u, 0u);
         context->ClearState();
     }
+#endif
     // Capture the rendered buffer before flip presentation releases it.
     dumpBackBufferOnce(presenter, presenter->present_count + 1u);
     if (presenter->draw_log_active) {
@@ -3454,7 +3760,20 @@ RecompD3dPresenterError submitPresent(
         DeleteFileA(presenter->draw_log_trigger);
     }
     /* Keep the presented guest frame for GetBackBuffer(-1) once a draw has used it. */
-    if (presenter->previous_frame != nullptr) {
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    /* With SDL's window, from the first Present on, as the SDL_GPU presenter does: SC2 holds its last frame on
+       screen with a Swap that leaves the front buffer alone while it loads, fading it with the gamma ramp, before
+       any draw has read the frame back. */
+    if (presenter->previous_frame == nullptr && !kept) {
+        RecompD3dTextureDesc desc{};
+        desc.format_byte = 0x12u;
+        desc.linear = true;
+        desc.width = presenter->config.width;
+        desc.height = presenter->config.height;
+        lookupBackBufferTexture(presenter, desc, true); // (made with this frame in it)
+    } else
+#endif
+    if (presenter->previous_frame != nullptr && !kept) {
         ID3D11ShaderResourceView *none = nullptr;
         presenter->context->PSSetShaderResources(0u, 1u, &none);
         copyGuestBuffer(presenter, presenter->previous_frame);
@@ -3545,10 +3864,16 @@ RecompD3dPresenterError submitPresent(
         double fps, frame_ms;
         const ULONGLONG now = GetTickCount64();
         if (sampleFrameRate(presenter->frame_rate, now, fps, frame_ms)) {
-            char title[96];
+            char title[160];
             std::snprintf(title, sizeof title, "DOA2U Recomp%s | %.1f FPS | %.1f ms/frame",
                 unpacedRun() ? " (unpaced)" : "", fps, frame_ms);
+#ifdef RECOMP_D3D11_SDL_WINDOW
+            std::snprintf(title, sizeof title, "%s%s | %.1f FPS | %.1f ms/frame", windowTitle().c_str(),
+                unpacedRun() ? " (unpaced)" : "", fps, frame_ms);
+            SDL_SetWindowTitle(presenter->sdl_window, title);
+#else
             SetWindowTextA(presenter->window, title);
+#endif
             // A late frame took over 1.5x this second's average: visible judder.
             double max_ms = 0.0;
             unsigned late = 0u;
@@ -3580,6 +3905,14 @@ RecompD3dPresenterError submitPresent(
        what this program actually rendered. Opt-in, and off by default. */
 
     if (!presenter->first_present_reported) {
+#ifdef RECOMP_D3D11_SDL_WINDOW
+        std::fprintf(stderr, "recomp d3d presenter: direct3d11 first present window=%ux%u driver=%s "
+            "create_hr=0x%08lX present_hr=0x%08lX\n", presenter->swap_width, presenter->swap_height,
+            presenter->driver_name, static_cast<unsigned long>(presenter->create_result),
+            static_cast<unsigned long>(present_result));
+        presenter->first_present_reported = true;
+        return RECOMP_D3D_PRESENTER_OK;
+#endif
         ShowWindow(presenter->window, SW_SHOW);
         UpdateWindow(presenter->window);
         if (!pumpMessages()) {
@@ -3707,17 +4040,35 @@ RecompD3dPresenterError d3d_backend_create(
         }
     }
     created->owner_thread = GetCurrentThreadId();
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "recomp d3d presenter: SDL video failed: %s\n", SDL_GetError());
+        delete created;
+        return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    }
+    const auto quitVideo = [] { SDL_QuitSubSystem(SDL_INIT_VIDEO); };
+#else
+    const auto quitVideo = [] {};
+#endif
     if (!createWindow(created)) {
         releasePresenter(created);
         delete created;
+        quitVideo();
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
     const HRESULT create_result = createGraphics(created);
     if (FAILED(create_result)) {
+        std::fprintf(stderr, "recomp d3d presenter: direct3d11 graphics failed hr=0x%08lX\n",
+            static_cast<unsigned long>(create_result));
         releasePresenter(created);
         delete created;
+        quitVideo();
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    std::fprintf(stderr, "recomp d3d presenter: direct3d11 target=%ux%u msaa=%u window=%ux%u\n",
+        mainWidth(created), mainHeight(created), created->msaa, created->swap_width, created->swap_height);
+#endif
     try {
         created->precompile = std::thread(precompileDrawShaders, &created->precompile_stop);
     } catch (const std::system_error &) {
@@ -4012,6 +4363,9 @@ RecompD3dPresenterError d3d_backend_destroy(
     if (destroyed->precompile.joinable()) destroyed->precompile.join();
     releasePresenter(destroyed);
     delete destroyed;
+#ifdef RECOMP_D3D11_SDL_WINDOW
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+#endif
     return RECOMP_D3D_PRESENTER_OK;
 }
 
@@ -4019,6 +4373,98 @@ void d3d_backend_set_immediate_present(bool enabled)
 {
     immediate_present = enabled;
 }
+
+#ifdef RECOMP_D3D11_SDL_WINDOW
+/* The frame the window shows (after gamma when the game set a ramp), at the main target's size, red in the low
+   byte: as d3d_presenter_sdl_gpu.cpp reads it (the in-game menu's picture of the game behind it). */
+RecompD3dPresenterError d3d_backend_read_frame(RecompD3dPresenter *presenter,
+    uint32_t *pixels, uint32_t capacity, uint32_t *width, uint32_t *height)
+{
+    if (presenter == nullptr || presenter != active_presenter) return RECOMP_D3D_PRESENTER_NOT_INITIALIZED;
+    if (GetCurrentThreadId() != presenter->owner_thread) return RECOMP_D3D_PRESENTER_WRONG_THREAD;
+    const uint32_t w = mainWidth(presenter), h = mainHeight(presenter);
+    *width = w;
+    *height = h;
+    if (pixels == nullptr) return RECOMP_D3D_PRESENTER_OK;
+    if (capacity < w * h) return RECOMP_D3D_PRESENTER_INVALID_ARGUMENT;
+    if (presenter->output_texture == nullptr || !renderOutput(presenter, presenter->vrr_target_view))
+        return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    D3D11_TEXTURE2D_DESC desc{};
+    presenter->output_texture->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0u;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0u;
+    ID3D11Texture2D *staging = nullptr;
+    if (FAILED(presenter->device->CreateTexture2D(&desc, nullptr, &staging))) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    presenter->context->CopyResource(staging, presenter->output_texture);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    bool read = false;
+    if (SUCCEEDED(presenter->context->Map(staging, 0u, D3D11_MAP_READ, 0u, &mapped))) {
+        for (uint32_t y = 0u; y < h; ++y) {
+            const auto *row = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(mapped.pData) +
+                static_cast<size_t>(mapped.RowPitch) * y);
+            for (uint32_t x = 0u; x < w; ++x) {
+                const uint32_t p = row[x]; // BGRA in memory to red in the low byte
+                pixels[y * w + x] = (p & 0xff00ff00u) | (p >> 16 & 0xffu) | (p & 0xffu) << 16;
+            }
+        }
+        presenter->context->Unmap(staging, 0u);
+        read = true;
+    }
+    releaseCom(staging);
+    return read ? RECOMP_D3D_PRESENTER_OK : RECOMP_D3D_PRESENTER_HOST_FAILURE;
+}
+
+/* Shows a picture (RGBA, red in the low byte) in the window in place of the game's frame, the overlay over it, as
+   d3d_presenter_sdl_gpu.cpp does: the in-game menu over its picture of the game. */
+RecompD3dPresenterError d3d_backend_show_image(RecompD3dPresenter *presenter,
+    const uint32_t *pixels, uint32_t width, uint32_t height)
+{
+    if (presenter == nullptr || presenter != active_presenter) return RECOMP_D3D_PRESENTER_NOT_INITIALIZED;
+    if (GetCurrentThreadId() != presenter->owner_thread) return RECOMP_D3D_PRESENTER_WRONG_THREAD;
+    if (pixels == nullptr || width == 0u || height == 0u) return RECOMP_D3D_PRESENTER_INVALID_ARGUMENT;
+    pumpEvents(presenter);
+    if (presenter->close_requested) return RECOMP_D3D_PRESENTER_CLOSED;
+    if (!fitSwapChain(presenter)) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    if (presenter->image_texture == nullptr || presenter->image_width != width || presenter->image_height != height) {
+        releaseCom(presenter->image_view);
+        releaseCom(presenter->image_texture);
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = desc.ArraySize = 1u;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1u;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(presenter->device->CreateTexture2D(&desc, nullptr, &presenter->image_texture)) ||
+            FAILED(presenter->device->CreateShaderResourceView(presenter->image_texture, nullptr,
+                &presenter->image_view))) {
+            releaseCom(presenter->image_texture);
+            return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+        }
+        presenter->image_width = width;
+        presenter->image_height = height;
+    }
+    presenter->context->UpdateSubresource(presenter->image_texture, 0u, nullptr, pixels, width * 4u, 0u);
+    const float whole[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    placeInWindow(presenter, presenter->image_view, whole);
+    RecompOverlayText overlay;
+    recomp_overlay_take(&overlay);
+    recomp_overlay_d3d11_draw(presenter->device, presenter->context, presenter->present_target_view,
+        presenter->swap_width, presenter->swap_height, &overlay);
+    const bool immediate = immediatePresent(presenter);
+    const HRESULT result = presenter->swap_chain->Present(immediate ? 0u : syncInterval(presenter),
+        immediate ? DXGI_PRESENT_DO_NOT_WAIT : 0u);
+    if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING) {
+        std::fprintf(stderr, "recomp d3d presenter: show_image Present failed hr=0x%08lX\n",
+            static_cast<unsigned long>(result));
+        return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    }
+    return RECOMP_D3D_PRESENTER_OK;
+}
+#endif
 
 D3dBackendVisibilityPoll d3d_backend_poll_visibility(
     RecompD3dPresenter *presenter, uint32_t *index, uint32_t *pixels)

@@ -13,6 +13,7 @@ namespace {
 bool ready;
 bool failed;
 double last_ms;
+UINT styled_height;
 
 double now_ms()
 {
@@ -27,6 +28,7 @@ bool start(ID3D11Device *device, ID3D11DeviceContext *context, UINT height)
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     recomp_overlay_imgui_style(static_cast<float>(height));
+    styled_height = height;
     if (!ImGui_ImplDX11_Init(device, context)) {
         std::fprintf(stderr, "[overlay] ImGui D3D11 backend failed to start\n");
         ImGui::DestroyContext();
@@ -36,6 +38,18 @@ bool start(ID3D11Device *device, ID3D11DeviceContext *context, UINT height)
     ready = true;
     last_ms = now_ms();
     return true;
+}
+
+/* A window that changed size (resized, full screen) gets the style and fonts for its height again, as
+   overlay_sdl_gpu.cpp does. */
+void restyle(UINT height)
+{
+    if (height == styled_height) return;
+    styled_height = height;
+    ImGui::GetStyle() = ImGuiStyle();
+    ImGui::GetIO().Fonts->Clear();
+    recomp_overlay_imgui_style(static_cast<float>(height));
+    ImGui_ImplDX11_InvalidateDeviceObjects();
 }
 
 }  // namespace
@@ -48,6 +62,7 @@ void recomp_overlay_d3d11_draw(ID3D11Device *device, ID3D11DeviceContext *contex
         return;
     }
     if (!start(device, context, height)) return;
+    restyle(height);
 
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
