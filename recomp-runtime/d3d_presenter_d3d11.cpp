@@ -54,6 +54,11 @@ static const unsigned char kSmaaSource[] = {
 };
 #endif
 
+/* A refused command names its line, as d3d_presenter_sdl_gpu.cpp's draws do, so a stop says what was missing. */
+#define D3D11_UNSUPPORTED() (std::fprintf(stderr, \
+    "recomp d3d presenter: unsupported (d3d_presenter_d3d11.cpp:%d)\n", __LINE__), \
+    RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND)
+
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"DOA2URecompPresenterWindow";
@@ -120,6 +125,8 @@ struct DrawPipeline {
     bool scaled_depth_bias;
     bool sample_depth_bias;
     bool coverage_only;
+    uint64_t pixel_hash;           // a general pixel program's (0: none), constants left out
+    RecompD3dPixelProgram pixel;   // (the program the shader was made from, when pixel_hash)
     ID3D11VertexShader *vertex_shader;
     ID3D11GeometryShader *geometry_shader;
     ID3D11PixelShader *pixel_shader;
@@ -336,6 +343,7 @@ struct RecompD3dPresenter {
     uint32_t sampler_count = 0u;
     uint32_t next_sampler_slot = 0u;
     ID3D11SamplerState *filter_sampler = nullptr;
+    ID3D11ShaderResourceView *white_view = nullptr; // 1x1 white: a pixel program's stage with no texture
     ID3D11SamplerState *program_mask_sampler = nullptr;
     bool draw_shared_ready = false;
     bool draw_shared_failed = false;
@@ -565,6 +573,7 @@ void releaseGraphics(RecompD3dPresenter *presenter)
     presenter->sampler_count = 0u;
     presenter->next_sampler_slot = 0u;
     releaseCom(presenter->filter_sampler);
+    releaseCom(presenter->white_view);
     releaseCom(presenter->program_mask_sampler);
     presenter->draw_vertex_capacity = 0u;
     presenter->draw_index_capacity = 0u;
@@ -1013,7 +1022,7 @@ RecompD3dPresenterError lookupDepthTarget(
             target.color.data, target.color.format_byte, color_width, color_height,
             desc.data, desc.format_byte, width, height,
             target.custom_depth ? 1 : 0);
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
     if (!target.custom_depth) {
         view = presenter->depth_view;
@@ -1027,7 +1036,7 @@ RecompD3dPresenterError lookupDepthTarget(
             "recomp d3d presenter: unsupported depth target data=0x%08X "
             "fmt=0x%02X size=%ux%u depth=%d\n",
             desc.data, desc.format_byte, width, height, desc.depth ? 1 : 0);
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
     /* A custom depth bound with the main target must match its host size and samples. */
     const bool host_main = color_width == presenter->config.width &&
@@ -1123,7 +1132,7 @@ RecompD3dPresenterError bindTarget(
                 "fmt=0x%02X size=%ux%u no_depth=%d\n",
                 desc.data, desc.format_byte, desc.width, desc.height,
                 target.no_depth ? 1 : 0);
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         }
 
         RenderTargetEntry *entry = findRenderTarget(presenter, desc);
@@ -1229,13 +1238,73 @@ RecompD3dPresenterError bindTarget(
 
 /* A main-sized offscreen target has the main target's host size, samples and
    format, so the frame copies whole; sampling it later resolves the copy. */
+/* CopyRects from the main color target, or from the frame Present last showed, into an offscreen target at a
+   point (d3d_presenter.h), each scaled as its own host target is: drawn through the scale pass's shaders, made
+   with SDL's window (vrrScaled), as the SDL_GPU presenter blits it. */
+ID3D11ShaderResourceView *lookupBackBufferTexture(
+    RecompD3dPresenter *presenter, const RecompD3dTextureDesc &desc, bool previous_frame);
+
+RecompD3dPresenterError submitCopyRect(RecompD3dPresenter *presenter, const RecompD3dPresenterCopyRectCommand &copy)
+{
+    const int32_t *r = copy.source;
+    if (r[0] < 0 || r[1] < 0 || r[2] <= r[0] || r[3] <= r[1] ||
+        r[2] > static_cast<int32_t>(presenter->config.width) || r[3] > static_cast<int32_t>(presenter->config.height) ||
+        copy.point[0] < 0 || copy.point[1] < 0 ||
+        copy.point[0] + (r[2] - r[0]) > static_cast<int32_t>(copy.destination.width) ||
+        copy.point[1] + (r[3] - r[1]) > static_cast<int32_t>(copy.destination.height) ||
+        presenter->vrr_vs == nullptr || presenter->vrr_constants == nullptr)
+        return D3D11_UNSUPPORTED();
+    // (until the first Present after this, the frame in progress stands in for the one shown)
+    RecompD3dTextureDesc main{};
+    main.format_byte = 0x12u;
+    main.linear = true;
+    main.width = presenter->config.width;
+    main.height = presenter->config.height;
+    ID3D11ShaderResourceView *source = lookupBackBufferTexture(presenter, main, copy.from_previous_frame);
+    if (source == nullptr) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    RecompD3dPresenterTarget target{};
+    target.offscreen = true;
+    target.no_depth = true;
+    target.color = copy.destination;
+    ID3D11RenderTargetView *color_view = nullptr;
+    ID3D11DepthStencilView *depth_view = nullptr;
+    const RecompD3dPresenterError error = bindTarget(presenter, target, color_view, depth_view);
+    if (error != RECOMP_D3D_PRESENTER_OK) return error;
+    if (RenderTargetEntry *entry = findRenderTarget(presenter, copy.destination)) entry->resolved = !entry->multisampled;
+    const float sx = presenter->target_scale_x, sy = presenter->target_scale_y;
+    const D3D11_VIEWPORT viewport = {copy.point[0] * sx, copy.point[1] * sy,
+        (r[2] - r[0]) * sx, (r[3] - r[1]) * sy, 0.0f, 1.0f};
+    const float width = static_cast<float>(presenter->config.width);
+    const float height = static_cast<float>(presenter->config.height);
+    const float rect[4] = {r[0] / width, r[1] / height, (r[2] - r[0]) / width, (r[3] - r[1]) / height};
+    auto *context = presenter->context;
+    context->UpdateSubresource(presenter->vrr_constants, 0u, nullptr, rect, 0u, 0u);
+    context->OMSetRenderTargets(1u, &color_view, nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+    context->OMSetDepthStencilState(nullptr, 0u);
+    context->RSSetState(nullptr);
+    context->RSSetViewports(1u, &viewport);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(presenter->vrr_vs, nullptr, 0u);
+    context->VSSetConstantBuffers(0u, 1u, &presenter->vrr_constants);
+    context->GSSetShader(nullptr, nullptr, 0u);
+    context->PSSetShader(presenter->vrr_ps, nullptr, 0u);
+    context->PSSetSamplers(0u, 1u, &presenter->vrr_sampler);
+    context->PSSetShaderResources(0u, 1u, &source);
+    context->Draw(3u, 0u);
+    ID3D11ShaderResourceView *none = nullptr;
+    context->PSSetShaderResources(0u, 1u, &none);
+    return RECOMP_D3D_PRESENTER_OK;
+}
+
 RecompD3dPresenterError submitCopyMainColor(
     RecompD3dPresenter *presenter,
     const RecompD3dTextureDesc &destination)
 {
     if (destination.width != presenter->config.width ||
         destination.height != presenter->config.height) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
     RecompD3dPresenterTarget target{};
     target.offscreen = true;
@@ -1261,7 +1330,7 @@ RecompD3dPresenterError submitClear(
     if ((clear.clear_depth &&
          (!std::isfinite(clear.z) || clear.z < 0.0f || clear.z > 1.0f)) ||
         (clear.clear_stencil && clear.stencil > 0xffu)) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
 
     ID3D11RenderTargetView *color_view;
@@ -1401,7 +1470,8 @@ bool createDrawPipeline(
     RecompD3dVertexLayout layout;
     std::string compiled_source;
     const RecompD3dDrawShaderKey key{fvf, pipeline.program_count, pipeline.program,
-        pipeline.coverage_only, pipeline.scaled_depth_bias, pipeline.sample_depth_bias};
+        pipeline.coverage_only, pipeline.scaled_depth_bias, pipeline.sample_depth_bias,
+        pipeline.pixel_hash != 0u ? &pipeline.pixel : nullptr};
     if (!recomp_d3d_draw_shader_source(key, layout, compiled_source)) {
         return false;
     }
@@ -1432,7 +1502,9 @@ bool createDrawPipeline(
             nullptr,
             &pipeline.pixel_shader);
     }
-    if (SUCCEEDED(result) && fvf == 0x42u && pipeline.program_count == 0u && !pipeline.coverage_only) {
+    // (a general pixel program's shader has no gs_main: its lines are drawn one pixel wide)
+    if (SUCCEEDED(result) && fvf == 0x42u && pipeline.program_count == 0u && !pipeline.coverage_only &&
+        pipeline.pixel_hash == 0u) {
         ID3DBlob *geometry_blob = nullptr;
         if (!compileDrawShader(compiled_source.c_str(), "gs_main", "gs_4_0", &geometry_blob)) result = E_FAIL;
         else result = presenter->device->CreateGeometryShader(geometry_blob->GetBufferPointer(),
@@ -1525,6 +1597,22 @@ bool ensureSharedDrawState(RecompD3dPresenter *presenter)
     presenter->draw_shared_failed = true;
 
     HRESULT result;
+    {
+        const uint32_t white = 0xffffffffu;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = desc.Height = desc.MipLevels = desc.ArraySize = 1u;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1u;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA data{&white, 4u, 0u};
+        ID3D11Texture2D *texture = nullptr;
+        result = presenter->device->CreateTexture2D(&desc, &data, &texture);
+        if (SUCCEEDED(result)) result = presenter->device->CreateShaderResourceView(texture, nullptr,
+            &presenter->white_view);
+        releaseCom(texture);
+        if (FAILED(result)) return false;
+    }
     D3D11_BUFFER_DESC constant_desc{};
     /* WVP/blend transforms and draw flags (140 floats), vc[192], then lighting:
        normal transforms, material/base, directions/colors/flags, world transforms,
@@ -1533,7 +1621,8 @@ bool ensureSharedDrawState(RecompD3dPresenter *presenter)
        stage-1 texture matrix (16), bump matrices, bump fog and fog color (16),
        the extra reflection world-view/normal transforms (96), and the stage-2
        texture matrix and flags (20), then scaled receiver depth bias (4). */
-    constant_desc.ByteWidth = (140u + 192u * 4u + 512u + 4u) * sizeof(float);
+    // (and the general pixel programs' constants and lighting after them: the whole block each draw uploads)
+    constant_desc.ByteWidth = static_cast<UINT>((kRecompD3dDrawConstantFloats + 3u) / 4u * 16u);
     constant_desc.Usage = D3D11_USAGE_DYNAMIC;
     constant_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     constant_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -1587,11 +1676,14 @@ const DrawPipeline *lookupDrawPipeline(
             draw->target.color.height == presenter->config.height)) &&
         draw->slope_scaled_depth_bias != 0.0f;
     if (count > 136u) return nullptr;
+    // A general pixel program's shader is its own, by the program's structure (d3d_pixel_program.h).
+    const bool general = draw && draw->pixel_program.kind != RECOMP_D3D_PIXEL_NONE;
+    const uint64_t pixel_hash = general ? recomp_d3d_pixel_program_hash(&draw->pixel_program) | 1u : 0u;
     for (uint32_t i = 0u; i < presenter->draw_pipeline_count; ++i) {
         DrawPipeline &pipeline = presenter->draw_pipelines[i];
 
         if (pipeline.used && pipeline.fvf == fvf && pipeline.program_count == count &&
-            pipeline.coverage_only == coverage_only &&
+            pipeline.coverage_only == coverage_only && pipeline.pixel_hash == pixel_hash &&
             pipeline.scaled_depth_bias == scaled_bias &&
             (!count || std::memcmp(pipeline.program, draw->program, count * 16u) == 0)) {
             return pipeline.failed ? nullptr : &pipeline;
@@ -1617,6 +1709,8 @@ const DrawPipeline *lookupDrawPipeline(
     pipeline.sample_depth_bias = scaled_bias && presenter->msaa > 1u;
     pipeline.program_count = count;
     if (count) std::memcpy(pipeline.program, draw->program, count * 16u);
+    pipeline.pixel_hash = pixel_hash;
+    if (general) pipeline.pixel = draw->pixel_program;
     pipeline.used = true;
     pipeline.failed = !createDrawPipeline(presenter, fvf, pipeline);
     return pipeline.failed ? nullptr : &pipeline;
@@ -2511,8 +2605,8 @@ RecompD3dPresenterError submitDraw(
     RecompD3dPresenter *presenter,
     const RecompD3dPresenterDrawCommand &draw, bool coverage_only = false)
 {
-    // shortcut: general pixel programs (d3d_pixel_program.h) are drawn by the SDL_GPU backend only so far.
-    if (draw.pixel_program.kind != RECOMP_D3D_PIXEL_NONE) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+    // A general pixel program (d3d_pixel_program.h): its shader and its stage textures, as the SDL_GPU backend's.
+    const bool general = draw.pixel_program.kind != RECOMP_D3D_PIXEL_NONE;
     const bool screen_offset = draw.screen_space_offset[0] != 0.0f || draw.screen_space_offset[1] != 0.0f;
     const bool geometry_line = recomp_d3d_draw_geometry_line(draw);
     // shortcut: programmable offsets are unsupported, add their viewport contract when needed.
@@ -2533,7 +2627,7 @@ RecompD3dPresenterError submitDraw(
         !std::isfinite(draw.reflection_mip_lod_bias) ||
         draw.reflection_mip_lod_bias < D3D11_MIP_LOD_BIAS_MIN ||
         draw.reflection_mip_lod_bias > D3D11_MIP_LOD_BIAS_MAX) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
     const bool sub_viewport = draw.has_transform && !draw.program_count && draw.viewport[2] > 0.0f;
 
@@ -2543,14 +2637,14 @@ RecompD3dPresenterError submitDraw(
         (!layout.pretransformed && !draw.has_transform && !draw.program_count) ||
         (draw.blend_weight_count != 0u &&
          layout.blend_weight_count != draw.blend_weight_count)) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
 
     D3D11_PRIMITIVE_TOPOLOGY topology;
     switch (draw.primitive_type) {
     case 2u:
         if (draw.index_count < 2u || draw.index_count % 2u != 0u)
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
         break;
     case 5u:
@@ -2572,7 +2666,7 @@ RecompD3dPresenterError submitDraw(
 
     const DrawPipeline *pipeline = lookupDrawPipeline(presenter, draw.fvf, &draw, coverage_only);
     if (pipeline == nullptr) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
 
     ID3D11RenderTargetView *color_view;
@@ -2586,13 +2680,13 @@ RecompD3dPresenterError submitDraw(
     if (draw.has_scissor) {
         if (draw.scissor[0] < 0 || draw.scissor[1] < 0 ||
             draw.scissor[2] < draw.scissor[0] || draw.scissor[3] < draw.scissor[1])
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         LONG *edges[] = {&scissor.left, &scissor.top, &scissor.right, &scissor.bottom};
         for (unsigned i = 0u; i < 4u; ++i) {
             const double edge = draw.scissor[i] * (i % 2u == 0u ?
                 presenter->target_scale_x : presenter->target_scale_y);
             if (!std::isfinite(edge) || edge > D3D11_VIEWPORT_BOUNDS_MAX)
-                return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+                return D3D11_UNSUPPORTED();
             *edges[i] = static_cast<LONG>(edge + 0.5);
         }
     }
@@ -2602,7 +2696,7 @@ RecompD3dPresenterError submitDraw(
             std::fprintf(stderr,
                 "recomp d3d presenter: cannot sample active render target "
                 "data=0x%08X\n", draw.texture.data);
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         }
     }
 
@@ -2625,7 +2719,7 @@ RecompD3dPresenterError submitDraw(
 
     if (draw.primitive_type == 7u) {
         if (draw.triangle_count > 4096u) {
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         }
         for (uint32_t i = 0u; i < draw.triangle_count; ++i) {
             fan_indices[i * 3u + 0u] = source_indices[0];
@@ -2647,9 +2741,41 @@ RecompD3dPresenterError submitDraw(
     const auto release_view = [](ID3D11ShaderResourceView *view) { if (view) view->Release(); };
     std::unique_ptr<ID3D11ShaderResourceView, decltype(release_view)> retained(
         has_second_texture ? texture_view : nullptr, release_view);
+    /* A general pixel program samples its stage textures, in slots 0 to 2; each view is held, as a later lookup
+       can evict an earlier one. A stage it does not sample, or one the host keeps no copy of, is white. */
+    ID3D11ShaderResourceView *stage_view[3]{};
+    std::unique_ptr<ID3D11ShaderResourceView, decltype(release_view)> stage_held[3]{
+        {nullptr, release_view}, {nullptr, release_view}, {nullptr, release_view}};
+    if (general) {
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            // (combiners name their sampled stages by texture mode, not by a stage count)
+            if ((draw.pixel_program.kind == RECOMP_D3D_PIXEL_FIXED_FUNCTION && i >= draw.pixel_program.stage_count) ||
+                !draw.pixel_program.stages[i].sampled) continue;
+            const auto &stage = draw.stage_textures[i];
+            if (stage.white) continue;
+            RecompD3dPresenterDrawCommand lookup{};
+            lookup.texture = stage.desc;
+            lookup.texture_bytes = stage.bytes;
+            lookup.texture_byte_count = stage.byte_count;
+            lookup.palette_bytes = stage.palette;
+            lookup.palette_byte_count = stage.palette_byte_count;
+            const RenderTargetEntry *sampled = findRenderTarget(presenter, stage.desc);
+            if (sampled != nullptr && sampled->render_view == color_view) return D3D11_UNSUPPORTED();
+            stage_view[i] = lookupTexture(presenter, lookup);
+            if (stage_view[i] == nullptr) {
+                std::fprintf(stderr, "recomp d3d presenter: stage %u texture data=0x%08X fmt=0x%02X size=%ux%u"
+                    " linear=%d pitch=%u bytes=%u\n", i, stage.desc.data, stage.desc.format_byte,
+                    stage.desc.width, stage.desc.height, stage.desc.linear ? 1 : 0, stage.desc.pitch,
+                    stage.byte_count);
+                return D3D11_UNSUPPORTED();
+            }
+            stage_view[i]->AddRef();
+            stage_held[i].reset(stage_view[i]);
+        }
+    }
     ID3D11ShaderResourceView *mask_view = nullptr;
     if (draw.has_alpha_mask) {
-        if (layout.texcoord_count != 2u) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        if (layout.texcoord_count != 2u) return D3D11_UNSUPPORTED();
         RecompD3dPresenterDrawCommand mask{};
         mask.texture = draw.alpha_mask;
         mask.texture_bytes = draw.alpha_mask_bytes;
@@ -2657,47 +2783,47 @@ RecompD3dPresenterError submitDraw(
         mask.palette_bytes = draw.alpha_mask_palette;
         mask.palette_byte_count = draw.alpha_mask_palette_byte_count;
         mask_view = lookupTexture(presenter, mask);
-        if (mask_view == nullptr || texture_view == nullptr) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        if (mask_view == nullptr || texture_view == nullptr) return D3D11_UNSUPPORTED();
     }
     if (draw.has_reflection || draw.program_alpha_mask) {
         if (draw.has_alpha_mask || draw.four_tap_filter || layout.pretransformed ||
             (draw.has_reflection && draw.program_alpha_mask) ||
             (draw.program_alpha_mask && layout.normal_offset == RECOMP_D3D_FVF_ABSENT) ||
-            layout.texcoord_count == 0u) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            layout.texcoord_count == 0u) return D3D11_UNSUPPORTED();
         RecompD3dPresenterDrawCommand reflection{};
         reflection.texture = draw.reflection_texture;
         reflection.texture_bytes = draw.reflection_bytes;
         reflection.texture_byte_count = draw.reflection_byte_count;
         mask_view = lookupTexture(presenter, reflection);
-        if (mask_view == nullptr || texture_view == nullptr) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        if (mask_view == nullptr || texture_view == nullptr) return D3D11_UNSUPPORTED();
     }
     if (draw.distortion) {
         if (draw.has_alpha_mask || draw.has_reflection || draw.program_alpha_mask ||
-            draw.four_tap_filter || layout.texcoord_count != 4u) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            draw.four_tap_filter || layout.texcoord_count != 4u) return D3D11_UNSUPPORTED();
         RecompD3dPresenterDrawCommand normal{};
         normal.texture = draw.reflection_texture;
         normal.texture_bytes = draw.reflection_bytes;
         normal.texture_byte_count = draw.reflection_byte_count;
         mask_view = lookupTexture(presenter, normal);
-        if (mask_view == nullptr || texture_view == nullptr) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        if (mask_view == nullptr || texture_view == nullptr) return D3D11_UNSUPPORTED();
     }
     if (draw.stage1_alpha_mask) {
         if (draw.has_alpha_mask || draw.has_reflection || draw.program_count || draw.distortion ||
             draw.four_tap_filter || (draw.stage1_kill_only ? layout.texcoord_count == 0u
-                : layout.texcoord_count != 2u)) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+                : layout.texcoord_count != 2u)) return D3D11_UNSUPPORTED();
         RecompD3dPresenterDrawCommand mask{};
         mask.texture = draw.reflection_texture;
         mask.texture_bytes = draw.reflection_bytes;
         mask.texture_byte_count = draw.reflection_byte_count;
         mask_view = lookupTexture(presenter, mask);
-        if (mask_view == nullptr || texture_view == nullptr) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        if (mask_view == nullptr || texture_view == nullptr) return D3D11_UNSUPPORTED();
     }
     std::unique_ptr<ID3D11ShaderResourceView, decltype(release_view)> retained_mask(nullptr, release_view);
     ID3D11ShaderResourceView *bump_view = nullptr;
     if (draw.reflection_stage2) {
         if (!draw.has_reflection || draw.program_count || draw.bump_env || draw.distortion ||
             draw.reflection_premultiplied || draw.reflection_skip_diffuse)
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         if (mask_view != nullptr) mask_view->AddRef();
         retained_mask.reset(mask_view);
         RecompD3dPresenterDrawCommand third{};
@@ -2706,12 +2832,12 @@ RecompD3dPresenterError submitDraw(
         third.texture_byte_count = draw.reflection_stage2_byte_count;
         bump_view = lookupTexture(presenter, third);
         if (bump_view == nullptr || mask_view == nullptr || texture_view == nullptr)
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
     }
     if (draw.bump_env) {
         if (!draw.program_count || draw.has_alpha_mask || draw.has_reflection || draw.program_alpha_mask ||
             draw.distortion || draw.stage1_alpha_mask || draw.four_tap_filter || draw.bright_pass)
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         RecompD3dPresenterDrawCommand mask{};
         mask.texture = draw.reflection_texture;
         mask.texture_bytes = draw.reflection_bytes;
@@ -2726,20 +2852,20 @@ RecompD3dPresenterError submitDraw(
         map.texture_byte_count = draw.alpha_mask_byte_count;
         bump_view = lookupTexture(presenter, map);
         if (bump_view == nullptr || mask_view == nullptr || texture_view == nullptr)
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
     }
     if (draw.four_tap_filter && (texture_view == nullptr ||
             !std::isfinite(draw.four_tap_scale) || !std::isfinite(draw.four_tap_sum_scale))) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
     if (draw.bright_pass && (texture_view == nullptr || draw.four_tap_filter ||
             draw.has_alpha_mask || draw.has_reflection || draw.program_count ||
             layout.texcoord_count != 1u || draw.texture.width == 0u || draw.texture.height == 0u)) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
     if (draw.luminance_tint && (texture_view == nullptr || draw.four_tap_filter || draw.bright_pass ||
             draw.has_alpha_mask || draw.has_reflection || draw.program_count || layout.texcoord_count != 1u)) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
     if (draw.program_count) dumpProgramTexture(presenter, texture_view, draw.program_alpha_mask);
     /* Observation only: bind counts say what the guest selected, not what a
@@ -2763,7 +2889,7 @@ RecompD3dPresenterError submitDraw(
         target.scale_y = presenter->target_scale_y;
         if (!recomp_d3d_draw_constants(draw, layout, target, texture_view != nullptr,
                 pipeline->scaled_depth_bias, draw_constants)) {
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         }
     }
     UINT index_offset = 0u;
@@ -2788,7 +2914,7 @@ RecompD3dPresenterError submitDraw(
     presenter->context->VSSetShader(pipeline->vertex_shader, nullptr, 0u);
     presenter->context->VSSetConstantBuffers(
         0u, 1u, &presenter->draw_constant_buffer);
-    presenter->context->GSSetShader(geometry_line ? pipeline->geometry_shader : nullptr, nullptr, 0u);
+    presenter->context->GSSetShader(geometry_line && !general ? pipeline->geometry_shader : nullptr, nullptr, 0u);
     presenter->context->GSSetConstantBuffers(0u, 1u, &presenter->draw_constant_buffer);
     presenter->context->PSSetShader(pipeline->pixel_shader, nullptr, 0u);
     presenter->context->PSSetConstantBuffers(
@@ -2820,6 +2946,21 @@ RecompD3dPresenterError submitDraw(
             : lookupDrawSampler(presenter, draw.bump_address_u, draw.bump_address_v, false, 0.0f);
         if (sampler == nullptr) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
         presenter->context->PSSetSamplers(2u, 1u, &sampler);
+    }
+    if (general) {
+        // The stages in slots 0 to 2, each with its own addressing, filter and bias; no volume.
+        ID3D11ShaderResourceView *stages[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            const auto &stage = draw.stage_textures[i];
+            stages[i] = stage_view[i] != nullptr ? stage_view[i] : presenter->white_view;
+            ID3D11SamplerState *stage_sampler = stage_view[i] == nullptr ? presenter->filter_sampler
+                : lookupDrawSampler(presenter, stage.address_u, stage.address_v, stage.point_mip_filter,
+                    std::isfinite(stage.mip_lod_bias)
+                        ? std::clamp(stage.mip_lod_bias, D3D11_MIP_LOD_BIAS_MIN, D3D11_MIP_LOD_BIAS_MAX) : 0.0f);
+            if (stage_sampler == nullptr) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+            presenter->context->PSSetSamplers(i, 1u, &stage_sampler);
+        }
+        presenter->context->PSSetShaderResources(0u, 4u, stages);
     }
     ID3D11RasterizerState *raster = lookupRasterState(presenter,
         geometry_line ? RECOMP_D3D_CULL_NONE : draw.cull_mode, draw.depth_bias, pipeline->scaled_depth_bias ? 0.0f : draw.slope_scaled_depth_bias);
@@ -2874,7 +3015,7 @@ RecompD3dPresenterError submitDraw(
             guest.TopLeftY + guest.Height > D3D11_VIEWPORT_BOUNDS_MAX ||
             !std::isfinite(guest.TopLeftX + guest.Width) ||
             !std::isfinite(guest.TopLeftY + guest.Height)))
-            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            return D3D11_UNSUPPORTED();
         /* 3925 SetViewport clamps to the bound target, and SetRenderTarget
            resets it to the full target, so the guest rect always fits. */
         presenter->context->RSSetViewports(1u, &guest);
@@ -3655,7 +3796,7 @@ RecompD3dPresenterError submitPresent(
     const RecompD3dPresenterPresentCommand &present)
 {
     if (present.effective_flags != 5u || present.swap_counter == 0u) {
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
 #ifdef RECOMP_D3D11_SDL_WINDOW
     pumpEvents(presenter);
@@ -3968,7 +4109,7 @@ RecompD3dPresenterError beginVisibility(RecompD3dPresenter *presenter)
 
 RecompD3dPresenterError endVisibility(RecompD3dPresenter *presenter, uint32_t index)
 {
-    if (presenter->visibility_active == nullptr) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+    if (presenter->visibility_active == nullptr) return D3D11_UNSUPPORTED();
     presenter->visibility_pending.reserve(presenter->visibility_pending.size() + 1u);
     // Polling returns every query to the free list without allocating.
     presenter->visibility_free.reserve(
@@ -4163,8 +4304,10 @@ RecompD3dPresenterError d3d_backend_submit(
         return endVisibility(presenter, command->data.visibility_index);
     case RECOMP_D3D_PRESENTER_COMMAND_COPY_MAIN_COLOR:
         return submitCopyMainColor(presenter, command->data.copy_destination);
+    case RECOMP_D3D_PRESENTER_COMMAND_COPY_RECT:
+        return submitCopyRect(presenter, command->data.copy_rect);
     default:
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     }
 }
 
@@ -4183,7 +4326,7 @@ RecompD3dPresenterError d3d_backend_draw_coverage(
         layout.pretransformed || draw->primitive_type < 5u || draw->primitive_type > 7u ||
         !draw->has_transform || draw->blend_weight_count > 3u ||
         (draw->blend_weight_count != 0u && draw->blend_weight_count != layout.blend_weight_count))
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
     if (draw->vertex_bytes == nullptr || draw->index_bytes == nullptr ||
         draw->vertex_count == 0u || draw->vertex_count > 65536u ||
         draw->index_count < 3u ||
@@ -4218,7 +4361,7 @@ RecompD3dPresenterError d3d_backend_draw_coverage(
         return RECOMP_D3D_PRESENTER_INVALID_ARGUMENT;
     /* A nested probe would add its samples to the guest's open query. */
     if (presenter->visibility_active != nullptr)
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        return D3D11_UNSUPPORTED();
 
     RecompD3dPresenterDrawCommand geometry{};
     geometry.fvf = draw->fvf;
