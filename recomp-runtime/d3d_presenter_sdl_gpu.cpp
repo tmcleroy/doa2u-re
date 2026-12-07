@@ -281,6 +281,7 @@ struct RecompD3dPresenter {
     float scale = 1.0f;
     SDL_GPUSampleCount msaa = SDL_GPU_SAMPLECOUNT_1;
     uint32_t msaa_count = 1u;
+    float anisotropy = 1.0f;  // RECOMP_D3D_ANISOTROPY: the game's textures' anisotropic filtering, 1 off
 
     SDL_GPUTexture *main_color = nullptr;    // the guest back buffer (multisampled with MSAA)
     SDL_GPUTexture *main_resolve = nullptr;  // main_color itself without MSAA
@@ -703,9 +704,14 @@ SDL_GPUSamplerAddressMode hostAddressMode(uint32_t mode)
 
 SDL_GPUSampler *createSampler(RecompD3dPresenter *presenter, SDL_GPUSamplerAddressMode u,
     SDL_GPUSamplerAddressMode v, SDL_GPUSamplerAddressMode w, bool point_mip_filter, float bias,
-    SDL_GPUFilter filter = SDL_GPU_FILTER_LINEAR)
+    SDL_GPUFilter filter = SDL_GPU_FILTER_LINEAR, bool texture = false)
 {
     SDL_GPUSamplerCreateInfo info{};
+    /* (the game's own textures alone, not the screen copies and filters: sharp at a slant, a floor far off) */
+    if (texture && filter == SDL_GPU_FILTER_LINEAR && presenter->anisotropy > 1.0f) {
+        info.enable_anisotropy = true;
+        info.max_anisotropy = presenter->anisotropy;
+    }
     info.min_filter = filter;
     info.mag_filter = filter;
     info.mipmap_mode = point_mip_filter ? SDL_GPU_SAMPLERMIPMAPMODE_NEAREST : SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
@@ -733,7 +739,7 @@ SDL_GPUSampler *lookupDrawSampler(RecompD3dPresenter *presenter, uint32_t addres
             return entry.sampler;
         }
     }
-    SDL_GPUSampler *sampler = createSampler(presenter, u, v, w, point_mip_filter, bias);
+    SDL_GPUSampler *sampler = createSampler(presenter, u, v, w, point_mip_filter, bias, SDL_GPU_FILTER_LINEAR, true);
     if (sampler != nullptr) presenter->samplers.push_back({u, v, w, point_mip_filter, bias, sampler});
     return sampler;
 }
@@ -3349,7 +3355,7 @@ bool createResources(RecompD3dPresenter *presenter)
     if (!uploadTexture(presenter, presenter->white_texture, &white, 4u, 0u, 1u, 1u) ||
         !uploadTexture(presenter, presenter->white_volume, &white, 4u, 0u, 1u, 1u)) return false;
     presenter->draw_sampler = createSampler(presenter, SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
-        SDL_GPU_SAMPLERADDRESSMODE_REPEAT, SDL_GPU_SAMPLERADDRESSMODE_REPEAT, false, 0.0f);
+        SDL_GPU_SAMPLERADDRESSMODE_REPEAT, SDL_GPU_SAMPLERADDRESSMODE_REPEAT, false, 0.0f, SDL_GPU_FILTER_LINEAR, true);
     presenter->filter_sampler = createSampler(presenter, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, true, 0.0f);
     presenter->program_mask_sampler = createSampler(presenter, SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
@@ -3450,6 +3456,8 @@ RecompD3dPresenterError d3d_backend_create(const RecompD3dPresenterConfig *confi
             static_cast<uint32_t>(std::clamp(std::atoi(msaa), 1, 32)));
         created->msaa_count = sampleCount(created->msaa);
     }
+    if (const char *anisotropy = std::getenv("RECOMP_D3D_ANISOTROPY"))
+        created->anisotropy = static_cast<float>(std::clamp(std::atoi(anisotropy), 1, 16));
     created->copy_mips = created->scale != 1.0f;
 
     const uint32_t main_width = mainWidth(created), main_height = mainHeight(created);
@@ -3497,9 +3505,9 @@ RecompD3dPresenterError d3d_backend_create(const RecompD3dPresenterConfig *confi
         ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC;
     SDL_SetGPUSwapchainParameters(created->device, created->window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, present_mode);
     if (!createResources(created)) return fail("presenter resources");
-    std::fprintf(stderr, "recomp d3d presenter: %s target=%ux%u msaa=%u window=%ux%u\n",
+    std::fprintf(stderr, "recomp d3d presenter: %s target=%ux%u msaa=%u anisotropy=%u window=%ux%u\n",
         SDL_GetGPUDeviceDriver(created->device), main_width, main_height, created->msaa_count,
-        window_width, window_height);
+        static_cast<unsigned>(created->anisotropy), window_width, window_height);
     try {
         created->precompile = std::thread(precompileDrawShaders, created);
     } catch (const std::system_error &) {

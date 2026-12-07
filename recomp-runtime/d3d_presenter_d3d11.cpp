@@ -273,6 +273,7 @@ struct RecompD3dPresenter {
     bool widescreen = false;
     float scale = 1.0f;         // RECOMP_D3D_SCALE: main target height multiplier
     uint32_t msaa = 1u;         // RECOMP_D3D_MSAA: main target sample count
+    uint32_t anisotropy = 1u;   // RECOMP_D3D_ANISOTROPY: the game's textures' anisotropic filtering, 1 off
     float target_scale_x = 1.0f, target_scale_y = 1.0f; // bound target / guest size
     uint32_t target_samples = 1u; // MSAA samples of the bound target
     // Occlusion queries: the open BEGIN, ended ones in submission order, reusable ones.
@@ -1586,6 +1587,13 @@ bool createDrawPipeline(
 }
 
 /* Device state every draw shares, independent of vertex format. */
+/* The game's textures' filter: anisotropic when asked for (its mip levels then always blended), else linear. */
+D3D11_FILTER textureFilter(const RecompD3dPresenter *presenter, bool point_mip_filter)
+{
+    if (presenter->anisotropy > 1u) return D3D11_FILTER_ANISOTROPIC;
+    return point_mip_filter ? D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+}
+
 bool ensureSharedDrawState(RecompD3dPresenter *presenter)
 {
     if (presenter->draw_shared_ready) {
@@ -1634,7 +1642,8 @@ bool ensureSharedDrawState(RecompD3dPresenter *presenter)
 
     /* Zero-initialized draw commands keep the original linear/wrap sampler. */
     D3D11_SAMPLER_DESC sampler_desc{};
-    sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler_desc.Filter = textureFilter(presenter, false);
+    sampler_desc.MaxAnisotropy = presenter->anisotropy;
     sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
     sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
     sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -1646,6 +1655,7 @@ bool ensureSharedDrawState(RecompD3dPresenter *presenter)
         return false;
     }
     sampler_desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sampler_desc.MaxAnisotropy = 1u;
     sampler_desc.AddressU = sampler_desc.AddressV = sampler_desc.AddressW =
         D3D11_TEXTURE_ADDRESS_CLAMP;
     result = presenter->device->CreateSamplerState(
@@ -2174,8 +2184,8 @@ ID3D11SamplerState *lookupDrawSampler(RecompD3dPresenter *presenter,
     desc.AddressU = u;
     desc.AddressV = v;
     desc.AddressW = w;
-    desc.Filter = point_mip_filter
-        ? D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    desc.Filter = textureFilter(presenter, point_mip_filter);
+    desc.MaxAnisotropy = presenter->anisotropy;
     desc.MipLODBias = bias;
     ID3D11SamplerState *state = nullptr;
     if (FAILED(presenter->device->CreateSamplerState(&desc, &state))) return nullptr;
@@ -4154,6 +4164,8 @@ RecompD3dPresenterError d3d_backend_create(
     if (const char *msaa = std::getenv("RECOMP_D3D_MSAA")) {
         created->msaa = std::clamp(std::atoi(msaa), 1, 32);
     }
+    if (const char *anisotropy = std::getenv("RECOMP_D3D_ANISOTROPY"))
+        created->anisotropy = static_cast<uint32_t>(std::clamp(std::atoi(anisotropy), 1, 16));
     const char *smaa = std::getenv("RECOMP_D3D_SMAA");
     created->smaa = smaa != nullptr && std::strcmp(smaa, "0") != 0;
     /* VRR shows each frame when it is presented, so any VRR display paces 60 Hz
@@ -4207,8 +4219,9 @@ RecompD3dPresenterError d3d_backend_create(
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
 #ifdef RECOMP_D3D11_SDL_WINDOW
-    std::fprintf(stderr, "recomp d3d presenter: direct3d11 target=%ux%u msaa=%u window=%ux%u\n",
-        mainWidth(created), mainHeight(created), created->msaa, created->swap_width, created->swap_height);
+    std::fprintf(stderr, "recomp d3d presenter: direct3d11 target=%ux%u msaa=%u anisotropy=%u window=%ux%u\n",
+        mainWidth(created), mainHeight(created), created->msaa, created->anisotropy, created->swap_width,
+        created->swap_height);
 #endif
     try {
         created->precompile = std::thread(precompileDrawShaders, &created->precompile_stop);
