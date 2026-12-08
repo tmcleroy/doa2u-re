@@ -76,6 +76,22 @@ void sleepUntil(Clock::time_point deadline, Now now)
     }
     while (now() < deadline) YieldProcessor();
 #else
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Linux PCs and the Steam Deck: the wait spins, no sleep. A sleep of a third of every frame let the Deck's
+    // CPU clock down (2.4 of 3.5 GHz), and the next frame then ran past its refresh: about 60 missed frames in a
+    // 90 s fight, ~15 with the core kept busy (issue #78). RECOMP_VBLANK_SLEEP=1 sleeps as before, for measuring.
+    static const bool sleep_in_wait = std::getenv("RECOMP_VBLANK_SLEEP") != nullptr;
+    if (!sleep_in_wait) {
+        while (now() < deadline) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
+        return;
+    }
+#endif
     const auto sleep_wait = deadline - spin_window - now();
     if (sleep_wait > Clock::duration::zero()) {
         std::this_thread::sleep_for(sleep_wait);
