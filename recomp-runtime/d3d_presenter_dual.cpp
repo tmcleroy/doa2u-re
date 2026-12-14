@@ -27,6 +27,8 @@ struct RecompD3d11Presenter;
 
 RECOMP_BACKEND_DECLARE(d3d11, RecompD3d11Presenter)
 RECOMP_BACKEND_DECLARE(sdlgpu, RecompD3dPresenter)
+bool sdlgpu_backend_borrow(RecompD3dPresenter *, std::thread::id);
+void sdlgpu_backend_finish(RecompD3dPresenter *);
 
 namespace {
 
@@ -123,4 +125,15 @@ D3dBackendVisibilityPoll d3d_backend_poll_visibility(RecompD3dPresenter *present
 {
     return direct3d11 ? d3d11_backend_poll_visibility(d3d11(presenter), index, pixels)
                       : sdlgpu_backend_poll_visibility(presenter, index, pixels);
+}
+
+// (Direct3D 11's device context stays on the one thread)
+bool d3d_backend_borrow(RecompD3dPresenter *presenter, std::thread::id worker)
+{
+    return !direct3d11 && sdlgpu_backend_borrow(presenter, worker);
+}
+
+void d3d_backend_finish(RecompD3dPresenter *presenter)
+{
+    if (!direct3d11) sdlgpu_backend_finish(presenter);
 }

@@ -28,6 +28,16 @@ RecompD3dPresenterError d3d_backend_read_frame(RecompD3dPresenter *presenter,
 RecompD3dPresenterError d3d_backend_show_image(RecompD3dPresenter *presenter,
     const uint32_t *pixels, uint32_t width, uint32_t height);
 
+#ifdef __cplusplus
+#include <thread>
+/* For d3d_presenter_inline.cpp's recording thread. borrow lets `worker` make the calls for clears, draws and copies
+   as well as the thread that made the presenter, one at a time; false when the backend keeps to its own thread.
+   finish records and submits what is queued: a command buffer is submitted by the thread that acquired it, so each
+   thread calls it before the other one goes on. */
+bool d3d_backend_borrow(RecompD3dPresenter *presenter, std::thread::id worker);
+void d3d_backend_finish(RecompD3dPresenter *presenter);
+#endif
+
 enum D3dBackendVisibilityPoll {
     D3D_BACKEND_VISIBILITY_IDLE,
     D3D_BACKEND_VISIBILITY_PENDING,

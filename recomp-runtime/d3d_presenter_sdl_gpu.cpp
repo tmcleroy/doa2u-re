@@ -228,11 +228,23 @@ struct QueuedDraw {
 
 /* Draws for one bound target, recorded as one render pass when the target
    changes or something must observe what they drew. */
+/* Bytes a resize leaves as they are: about 5 MB of vertices a frame were zeroed just before being copied over. */
+template <typename T>
+struct NoInitAllocator : std::allocator<T> {
+    template <typename U>
+    struct rebind { using other = NoInitAllocator<U>; };
+    template <typename U>
+    void construct(U *pointer) { ::new (static_cast<void *>(pointer)) U; }
+    template <typename U, typename... Args>
+    void construct(U *pointer, Args &&...args) { ::new (static_cast<void *>(pointer)) U(std::forward<Args>(args)...); }
+};
+using ByteBuffer = std::vector<uint8_t, NoInitAllocator<uint8_t>>;
+
 struct Segment {
     SDL_GPUTexture *color = nullptr;
     SDL_GPUTexture *depth = nullptr;
-    std::vector<uint8_t> vertex_data;
-    std::vector<uint8_t> index_data;
+    ByteBuffer vertex_data;
+    ByteBuffer index_data;
     std::vector<float> uniform_data;
     std::vector<QueuedDraw> draws;
 };
@@ -268,6 +280,7 @@ struct VisibilityQuery {
 struct RecompD3dPresenter {
     RecompD3dPresenterConfig config{};
     std::thread::id owner_thread;
+    std::thread::id worker_thread;      // (d3d_backend_borrow; none: the owner alone)
     SDL_Window *window = nullptr;
     SDL_GPUDevice *device = nullptr;
     RecompShaderTarget shader_target = RecompShaderTarget::Spirv;
@@ -1611,7 +1624,7 @@ SDL_GPUGraphicsPipeline *lookupPipeline(RecompD3dPresenter *presenter, const Pip
 
 /* ---- Recording ------------------------------------------------------------ */
 
-uint32_t appendAligned(std::vector<uint8_t> &data, const void *bytes, size_t size)
+uint32_t appendAligned(ByteBuffer &data, const void *bytes, size_t size)
 {
     const size_t offset = (data.size() + 15u) & ~size_t{15u};
     data.resize(offset + size);
@@ -1642,7 +1655,7 @@ bool ensureRingCapacity(RecompD3dPresenter *presenter, SDL_GPUBuffer *&buffer,
 
 /* Uploads one ring's segment bytes, cycling the ring when it wraps. */
 bool uploadRing(RecompD3dPresenter *presenter, SDL_GPUCopyPass *pass, SDL_GPUBuffer *buffer,
-    SDL_GPUTransferBuffer *transfer, uint32_t capacity, uint32_t &used, const std::vector<uint8_t> &bytes,
+    SDL_GPUTransferBuffer *transfer, uint32_t capacity, uint32_t &used, const ByteBuffer &bytes,
     uint32_t &base)
 {
     const uint32_t size = static_cast<uint32_t>(bytes.size());
@@ -3374,7 +3387,8 @@ bool createResources(RecompD3dPresenter *presenter)
 RecompD3dPresenterError checkOwner(RecompD3dPresenter *presenter)
 {
     if (presenter == nullptr || presenter != active_presenter) return RECOMP_D3D_PRESENTER_NOT_INITIALIZED;
-    return std::this_thread::get_id() == presenter->owner_thread
+    const auto caller = std::this_thread::get_id();
+    return caller == presenter->owner_thread || caller == presenter->worker_thread
         ? RECOMP_D3D_PRESENTER_OK : RECOMP_D3D_PRESENTER_WRONG_THREAD;
 }
 
@@ -3516,6 +3530,18 @@ RecompD3dPresenterError d3d_backend_create(const RecompD3dPresenterConfig *confi
     active_presenter = created;
     *presenter = created;
     return RECOMP_D3D_PRESENTER_OK;
+}
+
+bool d3d_backend_borrow(RecompD3dPresenter *presenter, std::thread::id worker)
+{
+    presenter->worker_thread = worker;
+    return true;
+}
+
+void d3d_backend_finish(RecompD3dPresenter *presenter)
+{
+    flushSegment(presenter);
+    submitCommands(presenter);
 }
 
 RecompD3dPresenterError d3d_backend_submit(RecompD3dPresenter *presenter, const RecompD3dPresenterCommand *command)

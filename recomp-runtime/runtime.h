@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* An XMM register is 128 bits wide. The union keeps both views because the
    bitwise ops implement sign-mask and select idioms that are only correct on
@@ -195,6 +196,25 @@ void recomp_guest_memset(
    side is a plain pointer because an XMM register is not guest memory. */
 void recomp_guest_load(void *destination, uint32_t source, size_t size);
 void recomp_guest_store(uint32_t destination, const void *source, size_t size);
+/* An XMM register or half of one, in line: a plain load or store when the address is plain RAM. The matrix and
+   skinning routines make over 100,000 of these a frame, each of them two calls deep through the functions above. */
+#define RECOMP_WIDE_ACCESS(bytes) \
+    static inline void recomp_guest_load_##bytes(void *destination, uint32_t source) \
+    { \
+        const uint8_t *memory = recomp_memory_ram(source, bytes##u); \
+        if (memory != NULL) memcpy(destination, memory, bytes##u); \
+        else recomp_guest_load(destination, source, bytes##u); \
+    } \
+    static inline void recomp_guest_store_##bytes(uint32_t destination, const void *source) \
+    { \
+        uint8_t *memory = recomp_memory_ram(destination, bytes##u); \
+        if (memory != NULL) memcpy(memory, source, bytes##u); \
+        else recomp_guest_store(destination, source, bytes##u); \
+    }
+
+RECOMP_WIDE_ACCESS(8)
+RECOMP_WIDE_ACCESS(16)
+#undef RECOMP_WIDE_ACCESS
 uint32_t *recomp_ebp_register(void);
 uint32_t *recomp_esp_register(void);
 bool recomp_dispatch(uint32_t guest_address);

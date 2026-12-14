@@ -502,21 +502,21 @@ static inline uint32_t RC_ROT(uint32_t value, unsigned count, int *cf,
    register itself is a host local and is addressed as a host pointer. */
 #define XMM_MEM(address) recomp_xmm_mem((uint32_t)(address))
 #define XMM_STORE(address, reg) \
-    recomp_guest_store((uint32_t)(address), &(reg), 16u)
+    recomp_guest_store_16((uint32_t)(address), &(reg))
 #define XMM_LOAD_LOW(reg, address) \
-    recomp_guest_load(&(reg).f[0], (uint32_t)(address), 8u)
+    recomp_guest_load_8(&(reg).f[0], (uint32_t)(address))
 #define XMM_STORE_LOW(address, reg) \
-    recomp_guest_store((uint32_t)(address), &(reg).f[0], 8u)
+    recomp_guest_store_8((uint32_t)(address), &(reg).f[0])
 #define XMM_LOAD_HIGH(reg, address) \
-    recomp_guest_load(&(reg).f[2], (uint32_t)(address), 8u)
+    recomp_guest_load_8(&(reg).f[2], (uint32_t)(address))
 #define XMM_STORE_HIGH(address, reg) \
-    recomp_guest_store((uint32_t)(address), &(reg).f[2], 8u)
+    recomp_guest_store_8((uint32_t)(address), &(reg).f[2])
 
 static inline RecompXmm recomp_xmm_mem(uint32_t address)
 {
     RecompXmm value;
 
-    recomp_guest_load(&value, address, 16u);
+    recomp_guest_load_16(&value, address);
     return value;
 }
 

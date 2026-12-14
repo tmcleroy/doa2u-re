@@ -314,11 +314,17 @@ extern "C" bool recomp_d3d_pixel_program_supported(const RecompD3dPixelProgram *
 
 extern "C" uint64_t recomp_d3d_pixel_program_hash(const RecompD3dPixelProgram *program)
 {
-    // FNV-1a over everything before the constants.
+    // Everything before the constants, a word at a time (every draw asks): multiplied and folded, so that each
+    // word reaches all the bits. The hash lives no longer than the run.
+    constexpr size_t size = offsetof(RecompD3dPixelProgram, constants);
     const auto *bytes = reinterpret_cast<const unsigned char *>(program);
     uint64_t hash = 1469598103934665603ull;
-    for (size_t i = 0u; i < offsetof(RecompD3dPixelProgram, constants); ++i) {
-        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    for (size_t i = 0u; i < size; i += sizeof(uint64_t)) {
+        uint64_t word = 0u;
+        if (size - i >= sizeof word) std::memcpy(&word, bytes + i, sizeof word);
+        else std::memcpy(&word, bytes + i, size % sizeof word);
+        hash = (hash ^ word) * 0x9e3779b97f4a7c15ull;
+        hash ^= hash >> 32u;
     }
     return hash;
 }
