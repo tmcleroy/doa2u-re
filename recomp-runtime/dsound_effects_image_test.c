@@ -140,6 +140,20 @@ int main(void)
         }
         CHECK(rejects(oversized, sizeof oversized, &image) == 0);
     }
+    /* Y storage, each effect's after the last's (Soulcalibur II's image). */
+    memcpy(bad, data, sizeof bad);
+    write_u32(bad + DESC + 28u, 0x200u);
+    write_u32(bad + DESC + 56u, 0x200u);
+    write_u32(bad + DESC + 60u, 0x320u);
+    CHECK(recomp_dsound_effects_parse(bad, TOTAL, initializer, &image) == RECOMP_DSOUND_OK);
+    CHECK(image.y_bytes == 0x520u && image.maps[1].y_offset == 0x200u && image.maps[1].y_bytes == 0x320u);
+    write_u32(bad + DESC + 56u, 0x204u); /* a gap */
+    CHECK(rejects(bad, TOTAL, &image) == 0);
+    write_u32(bad + DESC + 56u, 0x200u);
+    write_u32(bad + DESC + 60u, 0x1e04u); /* past the Y memory */
+    CHECK(rejects(bad, TOTAL, &image) == 0);
+    write_u32(bad + DESC + 60u, 0x322u); /* not whole words */
+    CHECK(rejects(bad, TOTAL, &image) == 0);
     memcpy(bad, data, sizeof bad);
     write_u32(bad + DESC + 64u, 0xc000u);
     write_u32(bad + DESC + 68u, 0u);
