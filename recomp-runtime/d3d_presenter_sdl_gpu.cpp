@@ -240,11 +240,25 @@ struct NoInitAllocator : std::allocator<T> {
 };
 using ByteBuffer = std::vector<uint8_t, NoInitAllocator<uint8_t>>;
 
+/* A segment's vertex or index bytes. They are written straight into the ring's mapped transfer buffer, from `base` on,
+   so the flush only uploads them: copying ~6 MB a frame into a vector and again into the transfer buffer at the
+   flush was a third of the recording thread, and the second copy fell at the frame's end, where the game waits for
+   it. When the ring has no room left (or none yet), they go to `spill` instead, laid out the same, and are copied at
+   the flush as before. */
+struct SegmentBytes {
+    uint8_t *mapped = nullptr;  // the transfer buffer, mapped for this segment (+ base)
+    uint32_t base = 0u, size = 0u;
+    bool cycle = false;          // the map cycled the transfer buffer (the ring wrapped): the upload cycles too
+    bool spilled = false;
+    ByteBuffer spill;
+    uint32_t bytes() const { return spilled ? static_cast<uint32_t>(spill.size()) : size; }
+};
+
 struct Segment {
     SDL_GPUTexture *color = nullptr;
     SDL_GPUTexture *depth = nullptr;
-    ByteBuffer vertex_data;
-    ByteBuffer index_data;
+    SegmentBytes vertex_data;
+    SegmentBytes index_data;
     std::vector<float> uniform_data;
     std::vector<QueuedDraw> draws;
 };
@@ -1632,6 +1646,55 @@ uint32_t appendAligned(ByteBuffer &data, const void *bytes, size_t size)
     return static_cast<uint32_t>(offset);
 }
 
+/* Appends `size` bytes 16-aligned to a segment's bytes in `transfer` (a ring of `capacity`, `used` taken); returns
+   their offset from the segment's start. */
+uint32_t appendSegment(RecompD3dPresenter *presenter, SegmentBytes &data, SDL_GPUTransferBuffer *transfer,
+    uint32_t capacity, uint32_t used, const void *bytes, size_t size)
+{
+    if (data.spilled) return appendAligned(data.spill, bytes, size);
+    if (data.mapped == nullptr) {
+        // The segment's first bytes: map the ring where they go, wrapping now when a quarter of it or less is left.
+        uint32_t base = (used + 255u) & ~255u;
+        bool cycle = false;
+        if (base > capacity || capacity - base < capacity / 4u) {
+            base = 0u;
+            cycle = true;
+        }
+        void *mapped = transfer != nullptr ? SDL_MapGPUTransferBuffer(presenter->device, transfer, cycle) : nullptr;
+        if (mapped == nullptr) {
+            data.spilled = true;
+            return appendAligned(data.spill, bytes, size);
+        }
+        data.mapped = static_cast<uint8_t *>(mapped) + base;
+        data.base = base;
+        data.size = 0u;
+        data.cycle = cycle;
+    }
+    const size_t offset = (data.size + 15u) & ~size_t{15u};
+    if (data.base + offset + size <= capacity) {
+        std::memcpy(data.mapped + offset, bytes, size);
+        data.size = static_cast<uint32_t>(offset + size);
+        return static_cast<uint32_t>(offset);
+    }
+    // No room left: what is written moves to the spill, and the flush uploads it the old way.
+    data.spill.resize(data.size);
+    std::memcpy(data.spill.data(), data.mapped, data.size);
+    SDL_UnmapGPUTransferBuffer(presenter->device, transfer);
+    data.mapped = nullptr;
+    data.spilled = true;
+    return appendAligned(data.spill, bytes, size);
+}
+
+/* Ends a segment's bytes: unmaps the ring if they were written into it. */
+void resetSegmentBytes(RecompD3dPresenter *presenter, SegmentBytes &data, SDL_GPUTransferBuffer *transfer)
+{
+    if (data.mapped != nullptr && transfer != nullptr) SDL_UnmapGPUTransferBuffer(presenter->device, transfer);
+    data.mapped = nullptr;
+    data.base = data.size = 0u;
+    data.cycle = data.spilled = false;
+    data.spill.clear();
+}
+
 bool ensureRingCapacity(RecompD3dPresenter *presenter, SDL_GPUBuffer *&buffer,
     SDL_GPUTransferBuffer *&transfer, uint32_t &capacity, uint32_t &used, uint32_t required,
     SDL_GPUBufferUsageFlags usage)
@@ -1673,6 +1736,25 @@ bool uploadRing(RecompD3dPresenter *presenter, SDL_GPUCopyPass *pass, SDL_GPUBuf
     return true;
 }
 
+/* Uploads a segment's bytes: written into the ring already (unmapped here), or the spill copied in by uploadRing. */
+bool uploadSegment(RecompD3dPresenter *presenter, SDL_GPUCopyPass *pass, SDL_GPUBuffer *buffer,
+    SDL_GPUTransferBuffer *transfer, uint32_t capacity, uint32_t &used, SegmentBytes &data, uint32_t &base)
+{
+    if (data.spilled) return uploadRing(presenter, pass, buffer, transfer, capacity, used, data.spill, base);
+    if (data.mapped == nullptr) {  // (no bytes)
+        base = 0u;
+        return true;
+    }
+    SDL_UnmapGPUTransferBuffer(presenter->device, transfer);
+    data.mapped = nullptr;
+    base = data.base;
+    SDL_GPUTransferBufferLocation source{transfer, data.base};
+    SDL_GPUBufferRegion destination{buffer, data.base, data.size};
+    SDL_UploadToGPUBuffer(pass, &source, &destination, data.cycle);
+    used = data.base + data.size;
+    return true;
+}
+
 void flushSegment(RecompD3dPresenter *presenter)
 {
     Segment &segment = presenter->segment;
@@ -1680,20 +1762,23 @@ void flushSegment(RecompD3dPresenter *presenter)
         releaseRetiredTextures(presenter);
         return;
     }
-    const uint32_t vertex_bytes = static_cast<uint32_t>(segment.vertex_data.size());
-    const uint32_t index_bytes = static_cast<uint32_t>(segment.index_data.size());
-    bool ready = ensureRingCapacity(presenter, presenter->vertex_buffer, presenter->vertex_transfer,
-            presenter->vertex_capacity, presenter->vertex_used, vertex_bytes, SDL_GPU_BUFFERUSAGE_VERTEX) &&
-        ensureRingCapacity(presenter, presenter->index_buffer, presenter->index_transfer,
-            presenter->index_capacity, presenter->index_used, index_bytes, SDL_GPU_BUFFERUSAGE_INDEX);
+    // (A ring is grown, and replaced, only for spilled bytes: written bytes fit it by construction.)
+    bool ready = (!segment.vertex_data.spilled ||
+            ensureRingCapacity(presenter, presenter->vertex_buffer, presenter->vertex_transfer,
+                presenter->vertex_capacity, presenter->vertex_used, segment.vertex_data.bytes(),
+                SDL_GPU_BUFFERUSAGE_VERTEX)) &&
+        (!segment.index_data.spilled ||
+            ensureRingCapacity(presenter, presenter->index_buffer, presenter->index_transfer,
+                presenter->index_capacity, presenter->index_used, segment.index_data.bytes(),
+                SDL_GPU_BUFFERUSAGE_INDEX));
     SDL_GPUCommandBuffer *commands = ready ? commandBuffer(presenter) : nullptr;
     uint32_t vertex_base = 0u, index_base = 0u;
     if (commands != nullptr) {
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
         ready = copy != nullptr &&
-            uploadRing(presenter, copy, presenter->vertex_buffer, presenter->vertex_transfer,
+            uploadSegment(presenter, copy, presenter->vertex_buffer, presenter->vertex_transfer,
                 presenter->vertex_capacity, presenter->vertex_used, segment.vertex_data, vertex_base) &&
-            uploadRing(presenter, copy, presenter->index_buffer, presenter->index_transfer,
+            uploadSegment(presenter, copy, presenter->index_buffer, presenter->index_transfer,
                 presenter->index_capacity, presenter->index_used, segment.index_data, index_base);
         if (copy != nullptr) SDL_EndGPUCopyPass(copy);
     }
@@ -1782,8 +1867,8 @@ void flushSegment(RecompD3dPresenter *presenter)
             segment.draws.size(), SDL_GetError());
     }
     segment.draws.clear();
-    segment.vertex_data.clear();
-    segment.index_data.clear();
+    resetSegmentBytes(presenter, segment.vertex_data, presenter->vertex_transfer);
+    resetSegmentBytes(presenter, segment.index_data, presenter->index_transfer);
     segment.uniform_data.clear();
     releaseRetiredTextures(presenter);
 }
@@ -1927,8 +2012,10 @@ void queueDraw(RecompD3dPresenter *presenter, SDL_GPUGraphicsPipeline *pipeline,
     Segment &segment = presenter->segment;
     QueuedDraw queued;
     queued.pipeline = pipeline;
-    queued.vertex_offset = appendAligned(segment.vertex_data, vertices, vertex_bytes);
-    queued.index_offset = appendAligned(segment.index_data, indices, index_count * sizeof(uint16_t));
+    queued.vertex_offset = appendSegment(presenter, segment.vertex_data, presenter->vertex_transfer,
+        presenter->vertex_capacity, presenter->vertex_used, vertices, vertex_bytes);
+    queued.index_offset = appendSegment(presenter, segment.index_data, presenter->index_transfer,
+        presenter->index_capacity, presenter->index_used, indices, index_count * sizeof(uint16_t));
     queued.index_count = index_count;
     /* The Transform buffer is the draw constants without vc[], which goes to
        the vertex stage's second buffer; consecutive draws often repeat both. */
@@ -3320,6 +3407,8 @@ void releasePresenter(RecompD3dPresenter *presenter)
     for (SDL_GPUBuffer *buffer : {presenter->vertex_buffer, presenter->index_buffer}) {
         if (buffer != nullptr) SDL_ReleaseGPUBuffer(presenter->device, buffer);
     }
+    resetSegmentBytes(presenter, presenter->segment.vertex_data, presenter->vertex_transfer);
+    resetSegmentBytes(presenter, presenter->segment.index_data, presenter->index_transfer);
     for (SDL_GPUTransferBuffer *buffer : {presenter->vertex_transfer, presenter->index_transfer}) {
         if (buffer != nullptr) SDL_ReleaseGPUTransferBuffer(presenter->device, buffer);
     }
