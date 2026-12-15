@@ -2,6 +2,7 @@
 #include "d3d_shader_chain.h"
 
 #include "d3d_shader_compiler.h"
+#include "d3d_shader_preset.h"
 
 #include <SDL3/SDL.h>
 
@@ -160,8 +161,8 @@ bool readShader(const std::string &path, std::string &out, std::string &error, i
 }
 
 struct Parameter {
-    std::string name;
-    float value;
+    std::string name, description;
+    float value, minimum, maximum, step;
 };
 
 struct Source {
@@ -195,8 +196,19 @@ void splitStages(const std::string &text, Source &source)
                 words >> parameter.name;
                 const size_t open = trimmed.find('"'), close = open == std::string::npos
                     ? std::string::npos : trimmed.find('"', open + 1u);
-                if (close != std::string::npos)
-                    parameter.value = std::strtof(trimmed.c_str() + close + 1u, nullptr);
+                if (close != std::string::npos) {
+                    parameter.description = trimmed.substr(open + 1u, close - open - 1u);
+                    // (default minimum maximum step: a missing one is the value before it, a step 0)
+                    const char *at = trimmed.c_str() + close + 1u;
+                    float *fields[4] = {&parameter.value, &parameter.minimum, &parameter.maximum, &parameter.step};
+                    for (int i = 0; i < 4; ++i) {
+                        char *end = nullptr;
+                        const float read = std::strtof(at, &end);
+                        if (end == at) break;
+                        *fields[i] = read;
+                        at = end;
+                    }
+                }
                 if (!parameter.name.empty()) source.parameters.push_back(parameter);
                 line.clear();
             }
@@ -445,6 +457,8 @@ struct RecompShaderChain {
     std::vector<Pass> passes;
     std::vector<Lut> luts;
     std::map<std::string, float> parameters;
+    // (what the passes declare, first of each name, for recomp_d3d_shader_parameters: `value` is the preset's own)
+    std::vector<Parameter> declared;
     std::map<SamplerKey, SDL_GPUSampler *> samplers;
     SDL_GPUBuffer *quad = nullptr;
     // (the game's picture at its own size: this frame's and, for OriginalHistory#, those before it, a ring)
@@ -586,7 +600,8 @@ bool loadChain(RecompShaderChain *chain, SDL_GPUShaderFormat format, const std::
         Source source;
         if (!readShader(joined(path->folder, path->text), text, error)) return false;
         splitStages(text, source);
-        for (const Parameter &parameter : source.parameters) chain->parameters.emplace(parameter.name, parameter.value);
+        for (const Parameter &parameter : source.parameters)
+            if (chain->parameters.emplace(parameter.name, parameter.value).second) chain->declared.push_back(parameter);
         pass.alias = textOf(values, "alias" + n, source.name);
         const bool last = i + 1 == count;
         // (scale_type sets both, scale_type_x and _y each; none: the source's size, the last pass the viewport's)
@@ -657,6 +672,7 @@ bool loadChain(RecompShaderChain *chain, SDL_GPUShaderFormat format, const std::
         if (const Value *value = valueOf(values, parameter.first))
             parameter.second = std::strtof(value->text.c_str(), nullptr);
     }
+    for (Parameter &parameter : chain->declared) parameter.value = chain->parameters[parameter.name];
     // Which outputs a pass samples from the frame before (PassFeedback#, an alias's Feedback), and how far back
     // the game's pictures go (OriginalHistory#)
     size_t history = 0u;
@@ -879,6 +895,29 @@ RecompShaderChain *recomp_shader_chain_load(SDL_GPUDevice *device, SDL_GPUShader
         return nullptr;
     }
     return chain;
+}
+
+std::vector<RecompD3dShaderParameter> recomp_shader_chain_parameters(const RecompShaderChain *chain)
+{
+    std::vector<RecompD3dShaderParameter> list;
+    if (chain == nullptr) return list;
+    for (const Parameter &parameter : chain->declared) {
+        RecompD3dShaderParameter &out = list.emplace_back();
+        std::snprintf(out.name, sizeof out.name, "%s", parameter.name.c_str());
+        std::snprintf(out.description, sizeof out.description, "%s", parameter.description.c_str());
+        out.value = parameter.value;
+        out.minimum = parameter.minimum;
+        out.maximum = parameter.maximum;
+        out.step = parameter.step;
+    }
+    return list;
+}
+
+void recomp_shader_chain_set_parameter(RecompShaderChain *chain, const std::string &name, float value)
+{
+    if (chain == nullptr) return;
+    const auto parameter = chain->parameters.find(name);
+    if (parameter != chain->parameters.end()) parameter->second = value;
 }
 
 void recomp_shader_chain_free(RecompShaderChain *chain)

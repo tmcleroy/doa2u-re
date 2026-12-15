@@ -3034,10 +3034,17 @@ void updateShaderChain(RecompD3dPresenter *presenter)
 {
     unsigned generation = 0u;
     const std::string preset = recomp_d3d_shader_preset(generation);
-    if (generation == presenter->shader_generation) return;
+    if (generation == presenter->shader_generation) {
+        // (values asked for since the last present)
+        if (presenter->shader_chain != nullptr)
+            for (const auto &value : recomp_d3d_shader_take_values())
+                recomp_shader_chain_set_parameter(presenter->shader_chain, value.first, value.second);
+        return;
+    }
     presenter->shader_generation = generation;
     recomp_shader_chain_free(presenter->shader_chain);
     presenter->shader_chain = nullptr;
+    recomp_d3d_shader_publish({});
     if (preset.empty()) {
         recomp_d3d_shader_report(0);
         return;
@@ -3049,6 +3056,7 @@ void updateShaderChain(RecompD3dPresenter *presenter)
     } else {
         std::fprintf(stderr, "recomp shader preset: %s\n", preset.c_str());
     }
+    recomp_d3d_shader_publish(recomp_shader_chain_parameters(presenter->shader_chain));
     recomp_d3d_shader_report(presenter->shader_chain != nullptr ? 1 : -1);
 }
 

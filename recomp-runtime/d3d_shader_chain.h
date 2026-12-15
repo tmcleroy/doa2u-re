@@ -5,6 +5,9 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "d3d_shader_preset.h"
 
 /* RetroArch's slang shader presets (https://github.com/libretro/slang-shaders: a .slangp naming passes of GLSL
    with their scales, formats, filters and look-up textures) drawn on SDL_GPU, for the presenter's picture. SDL_GPU
@@ -21,6 +24,10 @@ struct RecompShaderChain;
 /* nullptr with the reason. */
 RecompShaderChain *recomp_shader_chain_load(SDL_GPUDevice *device, SDL_GPUShaderFormat format,
     const std::string &preset, std::string &error);
+/* The parameters the passes declare (`#pragma parameter NAME "Description" default minimum maximum step`), each name
+   once, `value` the preset's own; and a new value for one, used from the next draw. */
+std::vector<RecompD3dShaderParameter> recomp_shader_chain_parameters(const RecompShaderChain *chain);
+void recomp_shader_chain_set_parameter(RecompShaderChain *chain, const std::string &name, float value);
 void recomp_shader_chain_free(RecompShaderChain *chain);
 
 /* Records the passes into `commands`, from `source`'s region, and returns the drawn picture, `drawn_width` x
