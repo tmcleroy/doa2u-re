@@ -4,7 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { IMAGE_HEADER = 0x800u, IMAGE_PAYLOAD = 0x818u, SCRATCH_BASE = 0xc000u };
+/* Y_LIMIT: the GP DSP's Y memory, 2048 words of 4 bytes. */
+enum { IMAGE_HEADER = 0x800u, IMAGE_PAYLOAD = 0x818u, SCRATCH_BASE = 0xc000u, Y_LIMIT = 0x2000u };
 
 static uint32_t read_u32(const uint8_t *data)
 {
@@ -57,7 +58,7 @@ uint32_t recomp_dsound_effects_parse(const uint8_t *data, uint32_t bytes,
     uint8_t *keys = NULL;
     uint8_t fixed_key[8];
     uint64_t state_start, descriptor;
-    uint32_t code_end = 0u, state_end = 0u, result = RECOMP_DSOUND_INVALID_PARAM;
+    uint32_t code_end = 0u, state_end = 0u, y_end = 0u, result = RECOMP_DSOUND_INVALID_PARAM;
     if (data == NULL || image == NULL || initializer == 0u || bytes < IMAGE_PAYLOAD)
         return result;
     state_start = IMAGE_PAYLOAD + (uint64_t)read_u32(data + IMAGE_HEADER + 4u) * 4u;
@@ -100,8 +101,12 @@ uint32_t recomp_dsound_effects_parse(const uint8_t *data, uint32_t bytes,
             state - IMAGE_PAYLOAD < state_end ||
             !range(scratch, map->scratch_bytes, SCRATCH_BASE,
                 (uint32_t)((uint64_t)SCRATCH_BASE + next.scratch_bytes))) goto done;
-        /* shortcut: Y storage is unused here; enable it after verifying a nonempty image. */
-        if (map->y_offset != 0u || map->y_bytes != 0u) goto done;
+        /* Y storage follows on from the previous effect's, as code does. Nothing here runs the DSP
+           programs, so it is only checked and recorded; images that use it (Soulcalibur II's chorus,
+           flanger and reverb) otherwise fail to download and the game loses its reverb. */
+        if (((map->y_offset | map->y_bytes) & 3u) != 0u || map->y_offset != y_end ||
+            map->y_bytes > Y_LIMIT - y_end) goto done;
+        y_end += map->y_bytes;
         map->code_offset = code - IMAGE_PAYLOAD;
         map->state_offset = state - IMAGE_PAYLOAD;
         map->scratch_offset = scratch - SCRATCH_BASE;
@@ -113,6 +118,7 @@ uint32_t recomp_dsound_effects_parse(const uint8_t *data, uint32_t bytes,
                 prior->scratch_offset, prior->scratch_bytes)) goto done;
         }
     }
+    next.y_bytes = y_end;
     for (uint32_t i = 0u; i < 81u; ++i) initializer = stream_step(initializer);
     for (uint32_t i = 0u; i < 8u; ++i) fixed_key[i] = (uint8_t)(initializer >> (i * 8u));
     decode(initializer, fixed_key, data + (uint32_t)descriptor + 8u + next.count * 32u,
