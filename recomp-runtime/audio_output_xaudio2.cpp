@@ -72,6 +72,7 @@ IXAudio2SubmixVoice *reverb_voice;
 OutputVoice voices[kVoiceCount];
 VoiceRouting routing[kVoiceCount];
 bool reported_nonzero[kVoiceCount];
+bool sound_begins[kVoiceCount];
 bool routing_reported[kVoiceCount];
 bool attempted, com_initialized, callback_registered, summary_printed, muted;
 /* Initialized COM; only this thread may release it. */
@@ -339,6 +340,11 @@ extern "C" void recomp_audio_output_shutdown(void)
         underruns, engine_glitches, reverb_updates, routing_updates);
 }
 
+extern "C" void recomp_audio_output_begin_sound(uint32_t slot)
+{
+    if (slot < kVoiceCount) sound_begins[slot] = true;
+}
+
 extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
 {
     if (!recomp_audio_output_on_owner_thread()) return;
@@ -537,15 +543,21 @@ extern "C" void recomp_audio_output_submit(
     XAUDIO2_VOICE_STATE state{};
     voice.source->GetState(&state, 0);
     const bool starved = state.BuffersQueued == 0;
-    if (starved && voice.queued > 0) ++underruns;
+    const bool begins = sound_begins[slot];
+    sound_begins[slot] = false;
+    if (starved && !begins && voice.queued > 0) ++underruns;
     /* BuffersQueued includes the active buffer; only retire the FIFO prefix. */
     while (voice.queued > state.BuffersQueued) {
         voice.front = (voice.front + 1) % kQueueSize;
         --voice.queued;
     }
     const uint8_t silence = bits_per_sample == 8 ? 0x80 : 0;
-    if (starved && !queueBuffer(voice, slot, nullptr,
-            sample_rate * kPrerollMs / 1000 * block_align, silence)) {
+    /* A sound that begins while the one before is still playing out gets what is missing of the cushion;
+       with less than a guest frame queued it would run dry between submissions. */
+    const uint64_t cushion_frames = sample_rate * kPrerollMs / 1000;
+    const uint64_t queued_frames = starved ? 0u : voice.bytes_submitted / block_align - state.SamplesPlayed;
+    if ((starved || begins) && queued_frames < cushion_frames && !queueBuffer(voice, slot, nullptr,
+            static_cast<uint32_t>(cushion_frames - queued_frames) * block_align, silence)) {
         return;
     }
     const float queued_ms = static_cast<float>(

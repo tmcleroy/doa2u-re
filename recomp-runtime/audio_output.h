@@ -59,6 +59,11 @@ int recomp_audio_output_set_reverb(const RecompAudioReverb *parameters);
 int recomp_audio_output_set_voice_routing(uint32_t slot, uint32_t channels,
     const float *dry, const float *wet);
 
+/* The next submission to this slot begins a sound (the voice was stopped, or
+   starts over), rather than going on with the one before: what is queued plays
+   out, and the cushion is topped up to its 50 ms ahead of the new sound. */
+void recomp_audio_output_begin_sound(uint32_t slot);
+
 /* Copies PCM before returning; never retains a guest-memory pointer.
    Slots: 0..255. PCM: 1000..200000 Hz, 1-3 channels, unsigned 8 bit, signed
    16 bit, or 32-bit IEEE float (1.0 = full scale; values beyond +/-1 allowed).

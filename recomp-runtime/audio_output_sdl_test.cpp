@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "audio_output.h"
 
+#include <SDL3/SDL.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -73,6 +75,34 @@ int main()
         static_cast<uint32_t>(pcm_mono_16.size() * sizeof(int16_t)), 20126, 1, 16, -1321);
     CHECK(recomp_audio_output_test_stream(3, &queued_after) == stream);
     CHECK(queued_after > queued_before);
+
+    // A sound played on a voice that has run dry, or nearly, starts behind the whole cushion. At 24 kHz SDL keeps
+    // the last sound's final frames queued after it ends, and they must not count as a voice still playing.
+    const std::vector<int16_t> frame_24k(400, 8000); // one 60 Hz guest frame
+    const auto submit_24k = [&frame_24k] {
+        recomp_audio_output_submit(4, reinterpret_cast<const uint8_t *>(frame_24k.data()),
+            static_cast<uint32_t>(frame_24k.size() * sizeof(int16_t)), 24000, 1, 16, 0);
+    };
+    const int cushion = 1200 * 2, frame = 400 * 2;
+    int queued = 0;
+    submit_24k();
+    SDL_Delay(500);
+    recomp_audio_output_test_stream(4, &queued);
+    CHECK(queued > 0 && queued < frame); // (the held frames)
+    const unsigned long long dry = recomp_audio_output_underruns();
+    recomp_audio_output_begin_sound(4);
+    submit_24k();
+    recomp_audio_output_test_stream(4, &queued);
+    CHECK(queued > cushion - frame && queued <= cushion + frame);
+    CHECK(recomp_audio_output_underruns() == dry); // a new sound is no gap
+    SDL_Delay(45);
+    recomp_audio_output_begin_sound(4);
+    submit_24k();
+    recomp_audio_output_test_stream(4, &queued);
+    CHECK(queued > cushion - frame && queued <= cushion + frame);
+    SDL_Delay(500);
+    submit_24k(); // the same sound going on, after a gap
+    CHECK(recomp_audio_output_underruns() == dry + 1);
 
     // Test invalid submissions (should be safely dropped)
     recomp_audio_output_submit(999, pcm_mono_8.data(), 10, 44100, 1, 8, 0); // invalid slot

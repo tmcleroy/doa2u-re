@@ -60,6 +60,7 @@ SDL_AudioDeviceID audio_device, reverb_device;
 SdlVoice voices[kVoiceCount];
 VoiceRouting routing[kVoiceCount];
 bool reported_nonzero[kVoiceCount];
+bool sound_begins[kVoiceCount];
 bool attempted, summary_printed, muted, reverb_ready;
 std::atomic<bool> player_muted{false};
 float master_gain = 1.0f;
@@ -401,6 +402,12 @@ extern "C" void *recomp_audio_output_test_stream(uint32_t slot, int *queued)
     return voices[slot].stream;
 }
 
+extern "C" void recomp_audio_output_begin_sound(uint32_t slot)
+{
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    if (slot < kVoiceCount) sound_begins[slot] = true;
+}
+
 extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
 {
     if (!recomp_audio_output_on_owner_thread()) return;
@@ -575,16 +582,31 @@ extern "C" void recomp_audio_output_submit(
         dropBuffer(slot, "queue-full");
         return;
     }
-    const bool starved = queued <= 0;
-    if (starved && voice.bytes_submitted > 0) ++underruns;
+    /* Below or above the device's rate SDL's resampler holds a voice's last few frames until more come, so a
+       voice that has run dry still counts them as queued; nothing available is what says it is dry. */
+    const bool starved = queued <= 0 || SDL_GetAudioStreamAvailable(voice.stream) <= 0;
+    const bool begins = sound_begins[slot];
+    sound_begins[slot] = false;
+    if (starved && !begins && voice.bytes_submitted > 0) ++underruns;
     const uint8_t silence = bits_per_sample == 8 && !routed ? 0x80 : 0;
     float queued_ms = queued > 0 ?
         static_cast<float>(queued / stream_align) * 1000.0f / sample_rate : 0.0f;
     if (starved) {
-        const uint32_t preroll = sample_rate * kPrerollMs / 1000 * stream_align;
+        /* (the held frames are the last sound's: they would be a tick ahead of the silence) */
+        SDL_ClearAudioStream(voice.stream);
+        if (voice.wet_stream) SDL_ClearAudioStream(voice.wet_stream);
+        queued_ms = 0.0f;
+    }
+    /* A sound that begins while the one before is still playing out gets what is missing of the cushion;
+       with less than a guest frame queued it would run dry between submissions. */
+    const uint32_t cushion_frames = sample_rate * kPrerollMs / 1000;
+    const uint32_t queued_frames = starved ? 0u : static_cast<uint32_t>(queued) / stream_align;
+    if (starved || (begins && queued_frames < cushion_frames)) {
+        const uint32_t missing = cushion_frames - queued_frames;
+        const uint32_t preroll = missing * stream_align;
         if (silence_buffer.size() < preroll) silence_buffer.resize(preroll);
         std::memset(silence_buffer.data(), silence, preroll);
-        const uint32_t wet_preroll = sample_rate * kPrerollMs / 1000 * wet_align;
+        const uint32_t wet_preroll = missing * wet_align;
         const uint8_t *wet_silence = nullptr;
         if (voice.wet_stream) {
             if (wet_silence_buffer.size() < wet_preroll) wet_silence_buffer.resize(wet_preroll);
