@@ -59,8 +59,10 @@ bool recomp_input_host_mouse_drag(float *dx, float *dy);
 
 /* A port's own layout (remapping): for each port and each Xbox control, the
    key (SDL scancode, or -1) and the gamepad button (SDL_GamepadButton, or -1)
-   or trigger (SDL_GamepadAxis, or -1) that press it. With a layout set the
-   built-in one is not used; each port's gamepad still drives its sticks.
+   or trigger (SDL_GamepadAxis, or -1) that press it; pad_axis may also be one
+   way of a stick (RECOMP_INPUT_STICK_WAY). With a layout set the built-in one
+   is not used; each port's gamepad still drives its sticks, but for the ways
+   given to a control, which do that alone.
    NULL returns to the built-in layout. Keys reach it from the SDL_GPU
    presenter. */
 typedef enum RecompInputControl {
@@ -73,6 +75,10 @@ typedef enum RecompInputControl {
     RECOMP_INPUT_CONTROL_LEFT_TRIGGER, RECOMP_INPUT_CONTROL_RIGHT_TRIGGER,
     RECOMP_INPUT_CONTROL_COUNT
 } RecompInputControl;
+
+/* A stick pushed one way, as a pad_axis past SDL's own (axis: SDL_GAMEPAD_AXIS_
+   LEFTX to RIGHTY; positive: right or down). */
+#define RECOMP_INPUT_STICK_WAY(axis, positive) (16 + (axis) * 2 + ((positive) ? 1 : 0))
 
 typedef struct RecompInputHostBinding {
     int16_t scancode;

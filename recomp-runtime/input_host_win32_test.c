@@ -153,6 +153,32 @@ int main(void)
     CHECK(pad.buttons == 0u && pad.analog_buttons[RECOMP_INPUT_ANALOG_A] == 0u);
     CHECK(recomp_input_host_sample(1u, &pad) && pad.buttons == 0x00a0u);
 
+    /* A layout's controls on a stick's ways: the right stick up is Up and right
+       is the B button; the left stick left is Down, and moves nothing itself,
+       while its other ways do. */
+    RecompInputHostLayout chosen;
+    for (uint32_t port = 0; port < RECOMP_INPUT_PORT_COUNT; ++port)
+        for (uint32_t control = 0; control < RECOMP_INPUT_CONTROL_COUNT; ++control)
+            chosen.controls[port][control] = (RecompInputHostBinding){-1, -1, -1};
+    chosen.controls[1][RECOMP_INPUT_CONTROL_UP].pad_axis = RECOMP_INPUT_STICK_WAY(SDL_GAMEPAD_AXIS_RIGHTY, 0);
+    chosen.controls[1][RECOMP_INPUT_CONTROL_B].pad_axis = RECOMP_INPUT_STICK_WAY(SDL_GAMEPAD_AXIS_RIGHTX, 1);
+    chosen.controls[1][RECOMP_INPUT_CONTROL_DOWN].pad_axis = RECOMP_INPUT_STICK_WAY(SDL_GAMEPAD_AXIS_LEFTX, 0);
+    recomp_input_host_set_layout(&chosen);
+    SDL_SetJoystickVirtualAxis(second, SDL_GAMEPAD_AXIS_RIGHTY, SDL_JOYSTICK_AXIS_MIN);
+    SDL_SetJoystickVirtualAxis(second, SDL_GAMEPAD_AXIS_RIGHTX, SDL_JOYSTICK_AXIS_MAX);
+    SDL_SetJoystickVirtualAxis(second, SDL_GAMEPAD_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MIN);
+    CHECK(recomp_input_host_sample(1u, &pad));
+    CHECK(pad.buttons == 0x0003u); /* DPAD_UP | DPAD_DOWN */
+    CHECK(pad.analog_buttons[RECOMP_INPUT_ANALOG_B] == 0xffu);
+    CHECK(pad.thumb_lx == 0 && pad.thumb_rx == 0 && pad.thumb_ry == 0);
+    SDL_SetJoystickVirtualAxis(second, SDL_GAMEPAD_AXIS_RIGHTY, 2000);
+    SDL_SetJoystickVirtualAxis(second, SDL_GAMEPAD_AXIS_RIGHTX, 9000);
+    SDL_SetJoystickVirtualAxis(second, SDL_GAMEPAD_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MAX);
+    CHECK(recomp_input_host_sample(1u, &pad));
+    CHECK(pad.buttons == 0u && pad.analog_buttons[RECOMP_INPUT_ANALOG_B] == 0u);
+    CHECK(pad.thumb_lx == 32767 && pad.thumb_ry == -2000);
+    recomp_input_host_set_layout(NULL);
+
     SDL_CloseJoystick(second);
     CHECK(SDL_DetachVirtualJoystick(second_id));
     CHECK(!recomp_input_host_sample(1u, &pad));

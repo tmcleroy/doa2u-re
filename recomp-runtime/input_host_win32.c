@@ -330,7 +330,36 @@ void recomp_input_host_set_layout(const RecompInputHostLayout *chosen)
     if (chosen != NULL) layout = *chosen;
 }
 
-/* A port's layout: each control is pressed by its key, button or trigger. */
+/* How far a pad_axis is pressed, 0 to 255: a trigger, or a stick's way (nothing
+   until half way, so a stick at rest presses no analog control). */
+static uint8_t axis_pressed(SDL_Gamepad *host, int pad_axis)
+{
+    const int first = RECOMP_INPUT_STICK_WAY(SDL_GAMEPAD_AXIS_LEFTX, 0);
+    if (pad_axis < first) {
+        return (uint8_t)(SDL_GetGamepadAxis(host, (SDL_GamepadAxis)pad_axis) >> 7);
+    }
+    if (pad_axis > RECOMP_INPUT_STICK_WAY(SDL_GAMEPAD_AXIS_RIGHTY, 1)) return 0u;
+    int value = SDL_GetGamepadAxis(host, (SDL_GamepadAxis)((pad_axis - first) / 2));
+    if (((pad_axis - first) & 1) == 0) value = -value;
+    if (value > 32767) value = 32767;
+    return value > 16000 ? (uint8_t)(value >= 16384 ? value >> 7 : 0x80) : 0u;
+}
+
+/* A stick's axis (SDL's sense) without the ways of it the port's layout has
+   given to a control. */
+static int16_t free_stick(uint32_t port, SDL_Gamepad *host, SDL_GamepadAxis axis)
+{
+    const int16_t value = SDL_GetGamepadAxis(host, axis);
+    if (value == 0) return 0;
+    const int way = RECOMP_INPUT_STICK_WAY(axis, value > 0);
+    for (uint32_t control = 0u; control < RECOMP_INPUT_CONTROL_COUNT; ++control) {
+        if (layout.controls[port][control].pad_axis == way) return 0;
+    }
+    return value;
+}
+
+/* A port's layout: each control is pressed by its key, button, trigger or
+   stick. */
 static bool sample_layout(uint32_t port, RecompInputGamepad *gamepad)
 {
     static const uint16_t digital[] = {
@@ -360,7 +389,7 @@ static bool sample_layout(uint32_t port, RecompInputGamepad *gamepad)
         if (host != NULL && binding->pad_button >= 0 &&
             SDL_GetGamepadButton(host, (SDL_GamepadButton)binding->pad_button)) value = 0xffu;
         if (host != NULL && binding->pad_axis >= 0) {
-            const uint8_t trigger = (uint8_t)(SDL_GetGamepadAxis(host, (SDL_GamepadAxis)binding->pad_axis) >> 7);
+            const uint8_t trigger = axis_pressed(host, binding->pad_axis);
             /* An analog control keeps the trigger's pressure; a digital one
                is pressed past half way. */
             if (control >= RECOMP_INPUT_CONTROL_A) {
@@ -376,10 +405,12 @@ static bool sample_layout(uint32_t port, RecompInputGamepad *gamepad)
         }
     }
     if (host != NULL) {
-        gamepad->thumb_lx = SDL_GetGamepadAxis(host, SDL_GAMEPAD_AXIS_LEFTX);
-        gamepad->thumb_ly = up_axis(host, SDL_GAMEPAD_AXIS_LEFTY);
-        gamepad->thumb_rx = SDL_GetGamepadAxis(host, SDL_GAMEPAD_AXIS_RIGHTX);
-        gamepad->thumb_ry = up_axis(host, SDL_GAMEPAD_AXIS_RIGHTY);
+        const int16_t left_down = free_stick(port, host, SDL_GAMEPAD_AXIS_LEFTY);
+        const int16_t right_down = free_stick(port, host, SDL_GAMEPAD_AXIS_RIGHTY);
+        gamepad->thumb_lx = free_stick(port, host, SDL_GAMEPAD_AXIS_LEFTX);
+        gamepad->thumb_ly = left_down == INT16_MIN ? INT16_MAX : (int16_t)-left_down;
+        gamepad->thumb_rx = free_stick(port, host, SDL_GAMEPAD_AXIS_RIGHTX);
+        gamepad->thumb_ry = right_down == INT16_MIN ? INT16_MAX : (int16_t)-right_down;
     }
     trace_sample(gamepad, host, is_focused);
     /* Port 0 is always there (the keyboard); another with keys of its own too. */
