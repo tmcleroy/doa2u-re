@@ -62,7 +62,7 @@ VoiceRouting routing[kVoiceCount];
 bool reported_nonzero[kVoiceCount];
 bool sound_begins[kVoiceCount];
 bool attempted, summary_printed, muted, reverb_ready;
-std::atomic<bool> player_muted{false};
+std::atomic<bool> player_muted{false}, player_mono{false};
 float master_gain = 1.0f;
 std::atomic<std::thread::id> owner_thread{};
 std::vector<uint8_t> silence_buffer, wet_silence_buffer;
@@ -96,8 +96,18 @@ void writeWavHeader(FILE *file, uint32_t data_bytes, int channels, int rate)
     std::fwrite("data", 1, 4, file); u32(data_bytes);
 }
 
-void SDLCALL dumpPostmix(void *, const SDL_AudioSpec *spec, float *buffer, int buflen)
+void mixToMono(const SDL_AudioSpec *spec, float *buffer, int buflen)
 {
+    if (!player_mono || spec->channels != 2) return;
+    const int samples = buflen / static_cast<int>(sizeof(float));
+    for (int i = 0; i + 1 < samples; i += 2)
+        buffer[i] = buffer[i + 1] = (buffer[i] + buffer[i + 1]) * 0.5f;
+}
+
+/* The dry device's mix, all its voices summed: made mono, then recorded */
+void SDLCALL dryPostmix(void *, const SDL_AudioSpec *spec, float *buffer, int buflen)
+{
+    mixToMono(spec, buffer, buflen);
     if (!dump_file || spec->channels != dump_channels || spec->freq != dump_rate) return;
     std::fwrite(buffer, 1, static_cast<size_t>(buflen), dump_file);
     dump_bytes += static_cast<uint64_t>(buflen);
@@ -116,6 +126,7 @@ void SDLCALL reverbPostmix(void *, const SDL_AudioSpec *spec, float *buffer, int
     recomp_audio_reverb_process(reverb, buffer, frames);
     /* shortcut: the 11-sample delay and pole assume 48 kHz; resample for other device rates. */
     recomp_xtalk_process_block(&xtalk, buffer, static_cast<uint32_t>(frames));
+    mixToMono(spec, buffer, buflen);
 }
 
 void dropBuffer(uint32_t slot, const char *reason)
@@ -262,6 +273,9 @@ extern "C" int recomp_audio_output_muted(void)
     return player_muted ? 1 : 0;
 }
 
+extern "C" void recomp_audio_output_set_mono(int value) { player_mono = value != 0; }
+extern "C" int recomp_audio_output_mono(void) { return player_mono ? 1 : 0; }
+
 extern "C" int recomp_audio_output_on_owner_thread(void)
 {
     const std::thread::id owner = owner_thread.load(std::memory_order_relaxed);
@@ -332,9 +346,9 @@ extern "C" void recomp_audio_output_initialize(void)
             dump_rate = spec.freq;
             dump_bytes = 0;
             writeWavHeader(dump_file, 0, dump_channels, dump_rate);
-            SDL_SetAudioPostmixCallback(audio_device, dumpPostmix, nullptr);
         }
     }
+    SDL_SetAudioPostmixCallback(audio_device, dryPostmix, nullptr);
     SDL_ResumeAudioDevice(audio_device);
     std::fprintf(stderr,
         "[audio-output] initialized backend=sdl3 master_gain=%.6f driver=%s "

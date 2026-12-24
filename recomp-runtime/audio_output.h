@@ -36,6 +36,11 @@ void recomp_audio_output_set_paused(int paused);
 unsigned long long recomp_audio_output_underruns(void);
 void recomp_audio_output_set_muted(int muted);
 int recomp_audio_output_muted(void);
+/* The player's Mono sound: both sides of what is heard made one, their
+   average, from any thread, before the device opens or while it plays. Not
+   with 6 speakers. RECOMP_AUDIO_CAPTURE records what is heard. */
+void recomp_audio_output_set_mono(int mono);
+int recomp_audio_output_mono(void);
 
 /* I3DL2 listener parameters, in hundredths of dB, seconds and percent.
    Native reverb is a semantic replacement; Xbox DSP bit parity is unproven. */

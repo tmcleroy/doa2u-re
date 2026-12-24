@@ -41,8 +41,10 @@ bool isStereoFloat48k(const WAVEFORMATEX *format)
 
 /* llvm-mingw has no CXAPOBase, so the few IXAPO methods the chain needs are
    implemented directly. Processing is in place on interleaved stereo float. */
-class Xtalk final : public IXAPO {
+class Xtalk : public IXAPO {
 public:
+    virtual ~Xtalk() = default; /* (Release deletes it) */
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override
     {
         if (!out) return E_POINTER;
@@ -156,7 +158,35 @@ private:
     RecompXtalk xtalk{};
 };
 
+class Mono final : public Xtalk {
+public:
+    explicit Mono(const volatile int *switch_on) : on(switch_on) {}
+
+    void STDMETHODCALLTYPE Process(UINT32 input_count,
+        const XAPO_PROCESS_BUFFER_PARAMETERS *input, UINT32 output_count,
+        XAPO_PROCESS_BUFFER_PARAMETERS *output, BOOL enabled) override
+    {
+        if (input_count != 1 || output_count != 1 || !input || !output) return;
+        output[0].ValidFrameCount = input[0].ValidFrameCount;
+        output[0].BufferFlags = input[0].BufferFlags;
+        if (!enabled || !*on || !output[0].pBuffer ||
+            input[0].BufferFlags == XAPO_BUFFER_SILENT) return;
+        float *samples = static_cast<float *>(output[0].pBuffer);
+        for (UINT32 i = 0; i < output[0].ValidFrameCount; ++i)
+            samples[2 * i] = samples[2 * i + 1] =
+                (samples[2 * i] + samples[2 * i + 1]) * 0.5f;
+    }
+
+private:
+    const volatile int *on;
+};
+
 } // namespace
+
+IUnknown *recomp_audio_mono_xapo_create(const volatile int *on)
+{
+    return new (std::nothrow) Mono(on);
+}
 
 IUnknown *recomp_audio_xtalk_xapo_create(void)
 {

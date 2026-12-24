@@ -12,6 +12,10 @@ extern "C" {
    reference. Returns null when allocation fails. */
 IUnknown *recomp_audio_xtalk_xapo_create(void);
 
+/* Both sides made one, their average, while *on is not zero: the same kind of
+   effect, for the mastering voice. `on` outlives it. */
+IUnknown *recomp_audio_mono_xapo_create(const volatile int *on);
+
 #ifdef __cplusplus
 }
 #endif

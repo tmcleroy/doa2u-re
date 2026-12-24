@@ -243,6 +243,9 @@ static int xaudio2_player_muted;
 extern "C" void recomp_audio_output_set_paused(int) {}
 extern "C" void recomp_audio_output_set_muted(int value) { xaudio2_player_muted = value != 0; }
 extern "C" int recomp_audio_output_muted(void) { return xaudio2_player_muted; }
+static volatile int xaudio2_player_mono;
+extern "C" void recomp_audio_output_set_mono(int value) { xaudio2_player_mono = value != 0; }
+extern "C" int recomp_audio_output_mono(void) { return xaudio2_player_mono; }
 
 extern "C" int recomp_audio_output_on_owner_thread(void)
 {
@@ -314,6 +317,17 @@ extern "C" void recomp_audio_output_initialize(void)
     if (FAILED(error)) {
         disableOutput("MasterSetVolume", error);
         return;
+    }
+    /* Mono sound, on everything heard (a recording's own chain takes its place) */
+    if (IUnknown *mono = recomp_audio_output_speakers() == 2 ?
+            recomp_audio_mono_xapo_create(&xaudio2_player_mono) : nullptr) {
+        XAUDIO2_EFFECT_DESCRIPTOR descriptor{mono, TRUE, 2};
+        XAUDIO2_EFFECT_CHAIN chain{1, &descriptor};
+        error = master->SetEffectChain(&chain);
+        mono->Release();
+        if (FAILED(error))
+            std::fprintf(stderr, "[audio-output] mono unavailable hr=0x%08lx\n",
+                static_cast<unsigned long>(error));
     }
     recomp_audio_capture_attach(master);
     std::fprintf(stderr,

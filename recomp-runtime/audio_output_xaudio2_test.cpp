@@ -118,6 +118,7 @@ struct FakeMaster {
     float volume = 1.0f;
     UINT32 channels = 0;
     HRESULT SetVolume(float gain) { volume = gain; return S_OK; }
+    template <class Chain> HRESULT SetEffectChain(const Chain *) { return S_OK; }
     void DestroyVoice()
     {
         for (const auto *source : fake_sources) check(source->destroyed);
