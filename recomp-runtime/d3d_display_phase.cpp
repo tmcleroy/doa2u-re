@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -72,6 +73,8 @@ std::condition_variable queue_changed;
 std::deque<std::pair<SDL_GPUDevice *, SDL_GPUFence *>> fences;
 std::thread waiter;
 bool stopping;
+bool waiter_done;
+std::atomic<bool> abandoned{false};
 
 CVReturn onRefresh(CVDisplayLinkRef, const CVTimeStamp *, const CVTimeStamp *out, CVOptionFlags, CVOptionFlags *, void *)
 {
@@ -149,11 +152,16 @@ void waitForFrames()
         {
             std::unique_lock<std::mutex> lock(queue_lock);
             queue_changed.wait(lock, [] { return stopping || !fences.empty(); });
-            if (fences.empty()) return;
+            if (fences.empty()) {
+                waiter_done = true;
+                queue_changed.notify_all();
+                return;
+            }
             next = fences.front();
             fences.pop_front();
         }
         SDL_WaitForGPUFences(next.first, true, &next.second, 1u);
+        if (abandoned.load()) return; // (the program is ending: nothing here may be used any more)
         const int64_t ended = hostNs(mach_absolute_time());
         SDL_ReleaseGPUFence(next.first, next.second);
         frameEnded(ended);
@@ -190,6 +198,7 @@ void recomp_display_phase_follow(SDL_Window *window)
     CVDisplayLinkStart(display_link);
     if (!waiter.joinable()) {
         stopping = false;
+        waiter_done = false;
         waiter = std::thread(waitForFrames);
     }
 }
@@ -207,15 +216,24 @@ bool recomp_display_phase_submit(SDL_GPUDevice *device, SDL_GPUCommandBuffer *co
     return true;
 }
 
-void recomp_display_phase_stop(void)
+bool recomp_display_phase_stop(void)
 {
+    bool ended = true;
     if (waiter.joinable()) {
         {
-            std::lock_guard<std::mutex> lock(queue_lock);
+            std::unique_lock<std::mutex> lock(queue_lock);
             stopping = true;
-            queue_changed.notify_one();
+            queue_changed.notify_all();
+            // The driver may never report a frame finished, and the wait for it has no end: the game hung on quitting.
+            ended = queue_changed.wait_for(lock, std::chrono::seconds(3), [] { return waiter_done; });
         }
-        waiter.join();
+        if (ended) {
+            waiter.join();
+        } else {
+            std::fputs("recomp display phase: the last frame never finished; quitting without it\n", stderr);
+            abandoned.store(true);
+            waiter.detach();
+        }
     }
     if (display_link != nullptr) {
         CVDisplayLinkStop(display_link);
@@ -223,6 +241,7 @@ void recomp_display_phase_stop(void)
         display_link = nullptr;
     }
     steering = Steering{};
+    return ended;
 }
 
 #pragma clang diagnostic pop
@@ -231,6 +250,6 @@ void recomp_display_phase_stop(void)
 
 void recomp_display_phase_follow(SDL_Window *) {}
 bool recomp_display_phase_submit(SDL_GPUDevice *, SDL_GPUCommandBuffer *) { return false; }
-void recomp_display_phase_stop(void) {}
+bool recomp_display_phase_stop(void) { return true; }
 
 #endif

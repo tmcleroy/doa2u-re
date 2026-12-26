@@ -15,7 +15,8 @@
 void recomp_display_phase_follow(SDL_Window *window);
 // Submits a frame's last command buffer; true when it was submitted here (else submit it as usual).
 bool recomp_display_phase_submit(SDL_GPUDevice *device, SDL_GPUCommandBuffer *commands);
-// Before the device goes: waits for the frames handed over and stops.
-void recomp_display_phase_stop(void);
+// Before the device goes: waits for the frames handed over and stops. False when the driver never finished one: the
+// wait for it still holds the device, which must then be left as it is.
+bool recomp_display_phase_stop(void);
 
 #endif
