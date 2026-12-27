@@ -71,6 +71,9 @@ constexpr char kDrawShaderPrologue[] =
     "    float4 raster_bias;\n"
     "    float4 pixel_constants[24];\n"
     "    float4 general_light[9];\n"
+    "    float4 cloth_colors[16];\n"
+    "    float4 skin_flags;\n"
+    "    float4 skin_eye;\n"
     "}\n"
     "Texture2D guest_texture : register(t0);\n"
     "Texture3D guest_volume : register(t3);\n"
@@ -373,6 +376,39 @@ int buildDrawShaderSource(
         has_diffuse ? "*=" : "=");
 }
 
+/* Skin (recomp_d3d_skin), after the camera effects of the Xtreme Beach Volleyball port. skinMask: how much a texel looks
+   like skin, warm and moderately saturated. skinLight: the draw's lights per pixel, the lit side as the game lights it,
+   the shadow's edge gaining the reddened light that passes under skin; and a soft highlight of two lobes. */
+constexpr char kSkinSource[] =
+    "float skinMask(float3 c) {\n"
+    "    float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b)), sat = (hi - lo) / max(hi, 1e-3f);\n"
+    "    return smoothstep(0.01f, 0.06f, c.r - c.g) * smoothstep(-0.03f, 0.02f, c.g - c.b) *\n"
+    "        smoothstep(0.08f, 0.16f, sat) * (1 - smoothstep(0.62f, 0.78f, sat)) * smoothstep(0.12f, 0.25f, hi);\n"
+    "}\n"
+    "float3 skinLight(VSOut input, float k, out float3 sheen) {\n"
+    "    float3 n = normalize(input.skin_normal.xyz), v = normalize(skin_eye.xyz - input.skin_pos);\n"
+    "    float3 rgb = input.skin_base, scatter = float3(0.3f, 0.08f, 0.04f) * (skin_flags.x * k);\n"
+    "    sheen = 0;\n"
+    "    for (uint i = 0; i < (uint)directional_flags.z; ++i) {\n"
+    "        float3 l = directional_directions[i].xyz; float atten = 1;\n"
+    "        if (light_positions[i].w > 0.5f) {\n"
+    "            l = light_positions[i].xyz - input.skin_pos;\n"
+    "            float d = length(l), denominator = dot(light_attenuation[i].xyz, float3(1, d, d * d));\n"
+    "            atten = d <= light_attenuation[i].w && denominator > 0 ? 1 / denominator : 0;\n"
+    "            l = d > 0 ? l / d : float3(0, 0, 0);\n"
+    "        }\n"
+    "        float ndl = dot(n, l), lambert = max(ndl, 0), wrapped = saturate((ndl + 0.3f) / 1.3f);\n"
+    "        float3 color = directional_colors[i].rgb * atten;\n"
+    "        rgb += input.skin_diffuse * color * (lambert + (wrapped - lambert) * scatter);\n"
+    "        float3 h = l + v;\n"
+    "        h *= rsqrt(max(dot(h, h), 1e-6f));\n"
+    "        float ndh = saturate(dot(n, h)), fresnel = 0.028f + 0.972f * pow(1 - saturate(dot(h, v)), 5);\n"
+    "        sheen += color * ((0.7f * pow(ndh, 48) + 0.3f * pow(ndh, 12)) * fresnel * saturate(ndl * 4));\n"
+    "    }\n"
+    "    sheen *= 6 * skin_flags.y * k;\n"
+    "    return saturate(rgb);\n"
+    "}\n";
+
 /* A general pixel program over an FVF draw (d3d_pixel_program.h): the vertex
    inputs as buildDrawShaderSource declares them, so the pipeline's attribute
    numbering holds, untransformed diffuse and texture coordinates passed to
@@ -406,8 +442,12 @@ bool buildGeneralShaderSource(const RecompD3dDrawShaderKey &key, const RecompD3d
         "    float4 t2 : TEXCOORD2;\n"
         "    float4 t3 : TEXCOORD3;\n"
         "    float4 specular : COLOR1;\n"
-        "    float fog_coord : TEXCOORD4;\n"
-        "};\n"
+        "    float fog_coord : TEXCOORD4;\n";
+    const bool skin = has_normal && has_diffuse && coords != 0u && !layout.pretransformed &&
+        layout.blend_weight_count == 0u && key.program_count == 0u;
+    if (skin) out += "    float4 skin_normal : TEXCOORD13;\n    float3 skin_pos : TEXCOORD14;\n"
+        "    float3 skin_base : TEXCOORD15;\n    float3 skin_diffuse : COLOR2;\n";
+    out += "};\n"
         "VSOut vs_main(VSIn input) {\n"
         "    VSOut output = (VSOut)0;\n";
     if (key.program_count) {
@@ -461,8 +501,14 @@ bool buildGeneralShaderSource(const RecompD3dDrawShaderKey &key, const RecompD3d
             "                spec += atten * light_specular[i].rgb * pow(max(dot(n, normalize(l + to_viewer)), 1e-6f), light_view.w);\n"
             "        }\n"
             "        output.color = float4(saturate(rgb), md.a);\n"
-            "        output.specular = float4(saturate(spec), 0);\n"
-            "    }\n";
+            "        output.specular = float4(saturate(spec), 0);\n";
+        if (skin) out += "        float alpha = round(input.diffuse.a * 255.0f);\n"
+            "        output.skin_normal = float4(n, alpha == 253 ? 1 : alpha == 255 ? 0.5f : 0);\n"
+            "        output.skin_pos = world_pos;\n"
+            "        output.skin_diffuse = md.rgb;\n"
+            "        output.skin_base = me + general_light[1].rgb * ma;\n"
+            "        for (uint j = 0; j < (uint)directional_flags.z; ++j) output.skin_base += light_ambient[j].rgb * ma;\n";
+        out += "    }\n";
     }
     for (uint32_t i = 0u; i < coords; ++i) {
         out += "    output.t" + std::to_string(i) + " = float4(input.texcoord" +
@@ -486,8 +532,16 @@ bool buildGeneralShaderSource(const RecompD3dDrawShaderKey &key, const RecompD3d
         "    }\n"
         "    return saturate(f);\n"
         "}\n";
+    if (skin) out += kSkinSource;
     out += "float4 ps_main(VSOut input) : SV_TARGET {\n";
+    if (skin) out += "    float3 sheen = 0;\n"
+        "    if (skin_flags.z > 0.5f && directional_flags.x > 0.5f && dot(input.skin_normal.xyz, input.skin_normal.xyz) > 0) {\n"
+        "        float k = input.skin_normal.w > 0.75f ? 1 : input.skin_normal.w > 0.4f\n"
+        "            ? skinMask(guest_texture.Sample(guest_sampler, input.t0.xy).rgb) : 0;\n"
+        "        input.color.rgb = lerp(input.color.rgb, skinLight(input, k, sheen), k);\n"
+        "    }\n";
     out += stages;
+    if (skin) out += "    shaded.rgb = saturate(shaded.rgb + sheen);\n";
     /* NV2A compares rounded 8-bit alpha, as the recognised paths do. */
     out += "    if (draw_flags.y > 0.5f) {\n"
         "        float alpha = round(saturate(shaded.a) * 255.0f);\n"
@@ -538,6 +592,59 @@ bool appendDepthBias(const RecompD3dDrawShaderKey &pipeline, std::string &compil
 
 } // namespace
 
+/* Marked cloth (recomp_d3d_cloth): its number goes with the points, and each read of texture 0 is coloured by it. */
+bool insertAfter(std::string &source, const char *line, const char *what)
+{
+    const auto at = source.find(line);
+    if (at == std::string::npos) return false;
+    source.insert(source.find('\n', at) + 1u, what);
+    return true;
+}
+void appendCloth(const RecompD3dDrawShaderKey &pipeline, const RecompD3dVertexLayout &layout, std::string &source)
+{
+    if (pipeline.coverage_only || pipeline.program_count || layout.pretransformed ||
+        layout.diffuse_offset == RECOMP_D3D_FVF_ABSENT || layout.texcoord_offset == RECOMP_D3D_FVF_ABSENT) return;
+    std::string out = source;
+    const char *const color = " = clothColor(";
+    const auto after = [&](const char *line, const char *name) {
+        const std::string what = std::string("        ") + name + ".rgb" + color + name + ".rgb, input.cloth);\n";
+        return insertAfter(out, line, what.c_str());
+    };
+    bool read = after("        float4 sampled = ", "sampled");
+    if (read) {
+        /* (that statement takes three lines: after its end) */
+        out = source;
+        read = after("sampled.a == 0.0f) discard;", "sampled") && after("        float4 base = guest_texture", "base");
+    } else {
+        read = after("    tex = guest_texture.Sample(", "tex");
+        read = after("    t0 = guest_texture.Sample(", "t0") || read;
+    }
+    if (!read || !insertAfter(out, "    float4 color : COLOR0;", "    nointerpolation float cloth : TEXCOORD12;\n") ||
+        !insertAfter(out, "VSOut output = (VSOut)0;",
+            "    {\n"
+            "        float4 mark = round(input.diffuse * 255.0f) - float4(216, 216, 216, 254);\n"
+            "        output.cloth = mark.r >= 0 && mark.r < 4 && mark.g >= 0 && mark.g < 4 && mark.b == 0 && mark.a == 0\n"
+            "            ? mark.r + 4 * mark.g + 1 : 0;\n"
+            "    }\n")) return;
+    const auto entry = out.find("float4 ps_main(VSOut input)");
+    if (entry == std::string::npos) return;
+    out.insert(entry,
+        "float3 clothColor(float3 c, float number) {\n"
+        "    if (number < 0.5f) return c;\n"
+        "    float4 to = cloth_colors[(uint)(number - 0.5f)];\n"
+        "    float light = dot(c, float3(0.299f, 0.587f, 0.114f));\n"
+        /* (a print's lights and darks stay, softened, about the colour asked for) */
+        "    if (to.w > 0) return saturate(to.rgb * min(0.3f + 0.7f * light / to.w, 1.5f));\n"
+        "    if (to.w < 0) {\n"
+        "        const float3 k = 0.57735f;\n"
+        "        float3 turned = c * to.x + cross(k, c) * to.y + k * dot(k, c) * (1 - to.x);\n"
+        "        return saturate(lerp(light.xxx, turned, to.z) * -to.w);\n"
+        "    }\n"
+        "    return c;\n"
+        "}\n");
+    source = out;
+}
+
 /* Builds the HLSL for one FVF, plus its vertex program when it has one. */
 bool recomp_d3d_draw_shader_source(
     const RecompD3dDrawShaderKey &pipeline, RecompD3dVertexLayout &layout,
@@ -551,6 +658,7 @@ bool recomp_d3d_draw_shader_source(
     if (general) {
         if (pipeline.coverage_only ||
             !buildGeneralShaderSource(pipeline, layout, *pipeline.pixel, compiled_source)) return false;
+        appendCloth(pipeline, layout, compiled_source);
         return appendDepthBias(pipeline, compiled_source);
     }
 
@@ -561,6 +669,7 @@ bool recomp_d3d_draw_shader_source(
             pipeline.coverage_only) != source_size) return false;
     compiled_source.resize(static_cast<size_t>(source_size));
     if (pipeline.coverage_only) return true;
+    appendCloth(pipeline, layout, compiled_source);
     if (layout.blend_weight_count != 0u && !layout.pretransformed &&
         layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT) {
         std::string reflection = "        if (blend_flags.x > 0.5f) {\n"
@@ -712,6 +821,10 @@ bool recomp_d3d_draw_shader_source(
     return appendDepthBias(pipeline, compiled_source);
 }
 
+extern "C" float recomp_d3d_cloth[16][4] = {};
+extern "C" float recomp_d3d_skin[2] = {};
+extern "C" float recomp_d3d_occlusion = 0.0f;
+
 bool recomp_d3d_draw_constants(
     const RecompD3dPresenterDrawCommand &draw, const RecompD3dVertexLayout &layout,
     const RecompD3dDrawTargetState &target, bool texture_bound, bool scaled_depth_bias,
@@ -721,6 +834,14 @@ bool recomp_d3d_draw_constants(
     const bool geometry_line = recomp_d3d_draw_geometry_line(draw);
     const bool sub_viewport = draw.has_transform && !draw.program_count && draw.viewport[2] > 0.0f;
     std::fill(constants_out, constants_out + kRecompD3dDrawConstantFloats, 0.0f);
+    std::memcpy(constants_out + kRecompD3dClothFloat, recomp_d3d_cloth, sizeof recomp_d3d_cloth);
+    if (draw.directional.enabled && draw.directional.skin && (recomp_d3d_skin[0] > 0.0f || recomp_d3d_skin[1] > 0.0f)) {
+        float *skin = constants_out + kRecompD3dSkinFloat;
+        skin[0] = recomp_d3d_skin[0];
+        skin[1] = recomp_d3d_skin[1];
+        skin[2] = 1.0f;
+        std::memcpy(skin + 4, draw.directional.eye, sizeof draw.directional.eye);
+    }
     std::memcpy(constants_out + kRecompD3dPixelConstantsFloat, draw.pixel_program.constants,
         sizeof draw.pixel_program.constants);
     if (draw.directional.enabled && draw.pixel_program.kind != RECOMP_D3D_PIXEL_NONE) {

@@ -212,6 +212,7 @@ struct ShaderKeyEqual {
 
 struct QueuedDraw {
     SDL_GPUGraphicsPipeline *pipeline = nullptr;
+    SDL_GPUGraphicsPipeline *occluder = nullptr;  // draws it into the occlusion depth too
     uint32_t vertex_offset = 0u;
     uint32_t index_offset = 0u;
     uint32_t index_count = 0u;
@@ -365,6 +366,18 @@ struct RecompD3dPresenter {
     SDL_GPUGraphicsPipeline *gamma_pipeline = nullptr;
     /* The RetroArch preset the window's picture goes through (d3d_shader_preset.h), and the ask it was made for */
     RecompShaderChain *shader_chain = nullptr;
+    /* Contact shadows (recomp_d3d_occlusion): the scene's solid draws once more into a depth of their own, one sample a
+       pixel and no larger than it need be, from which the darkening is worked out, blurred and multiplied in */
+    SDL_GPUTexture *occlusion_depth = nullptr;
+    SDL_GPUTexture *occlusion_targets[2]{};             // as worked out, blurred
+    SDL_GPUGraphicsPipeline *occlusion_pipelines[3]{};  // work out, blur, multiply in
+    uint32_t occlusion_width = 0u, occlusion_height = 0u;
+    bool occlusion_failed = false;
+    bool occlusion_alone = false;
+    float occlusion = 0.0f;       // this scene's strength; 0: not drawn
+    bool occlusion_drawn = false; // the occlusion depth holds something solid
+    float occlusion_lens[4]{};    // x and y scale, then z = [2] w + [3]
+    float occlusion_view[4]{};    // the scene's viewport, in parts of the target
     unsigned shader_generation = 0u;
     SDL_GPUTexture *gamma_target = nullptr;
     /* show_image's picture, and its size */
@@ -1604,7 +1617,7 @@ SDL_GPUGraphicsPipeline *lookupPipeline(RecompD3dPresenter *presenter, const Pip
         color.blend_state.alpha_blend_op = hostBlendOp(draw.blend.op);
     }
     info.target_info.color_target_descriptions = &color;
-    info.target_info.num_color_targets = 1u;
+    info.target_info.num_color_targets = state.color_format != SDL_GPU_TEXTUREFORMAT_INVALID ? 1u : 0u;
     info.target_info.has_depth_stencil_target = state.depth_format != SDL_GPU_TEXTUREFORMAT_INVALID;
     info.target_info.depth_stencil_format = state.depth_format;
 
@@ -1796,7 +1809,8 @@ void flushSegment(RecompD3dPresenter *presenter)
         depth.stencil_store_op = SDL_GPU_STOREOP_STORE;
         pass = SDL_BeginGPURenderPass(commands, &color, 1, segment.depth != nullptr ? &depth : nullptr);
     }
-    if (pass != nullptr) {
+    /* The queued draws; or, scaled, those solid ones the contact shadows are worked out from */
+    const auto record = [&](SDL_GPURenderPass *pass, bool occluders, float sx, float sy) {
         SDL_GPUGraphicsPipeline *pipeline = nullptr;
         uint32_t uniforms = UINT32_MAX, program = UINT32_MAX;
         SDL_GPUTextureSamplerBinding bound[4]{};
@@ -1808,9 +1822,11 @@ void flushSegment(RecompD3dPresenter *presenter)
         SDL_Rect scissor{-1, -1, -1, -1};
         uint32_t vertex_offset = UINT32_MAX, index_offset = UINT32_MAX;
         for (const QueuedDraw &draw : segment.draws) {
-            if (draw.pipeline != pipeline) {
-                SDL_BindGPUGraphicsPipeline(pass, draw.pipeline);
-                pipeline = draw.pipeline;
+            SDL_GPUGraphicsPipeline *const use = occluders ? draw.occluder : draw.pipeline;
+            if (use == nullptr) continue;
+            if (use != pipeline) {
+                SDL_BindGPUGraphicsPipeline(pass, use);
+                pipeline = use;
             }
             if (vertex_base + draw.vertex_offset != vertex_offset) {
                 vertex_offset = vertex_base + draw.vertex_offset;
@@ -1853,15 +1869,42 @@ void flushSegment(RecompD3dPresenter *presenter)
             }
             if (std::memcmp(&draw.viewport, &viewport, sizeof viewport) != 0) {
                 viewport = draw.viewport;
-                SDL_SetGPUViewport(pass, &viewport);
+                const SDL_GPUViewport scaled{viewport.x * sx, viewport.y * sy, viewport.w * sx, viewport.h * sy,
+                    viewport.min_depth, viewport.max_depth};
+                SDL_SetGPUViewport(pass, &scaled);
             }
             if (std::memcmp(&draw.scissor, &scissor, sizeof scissor) != 0) {
                 scissor = draw.scissor;
-                SDL_SetGPUScissor(pass, &scissor);
+                SDL_Rect scaled = scissor;
+                if (occluders) {
+                    scaled.x = static_cast<int>(scissor.x * sx);
+                    scaled.y = static_cast<int>(scissor.y * sy);
+                    scaled.w = std::min(static_cast<int>(std::ceil(scissor.w * sx)), static_cast<int>(presenter->occlusion_width) - scaled.x);
+                    scaled.h = std::min(static_cast<int>(std::ceil(scissor.h * sy)), static_cast<int>(presenter->occlusion_height) - scaled.y);
+                }
+                SDL_SetGPUScissor(pass, &scaled);
             }
             SDL_DrawGPUIndexedPrimitives(pass, draw.index_count, 1u, 0u, 0, 0u);
         }
+    };
+    if (pass != nullptr) {
+        record(pass, false, 1.0f, 1.0f);
         SDL_EndGPURenderPass(pass);
+        if (std::any_of(segment.draws.begin(), segment.draws.end(),
+                [](const QueuedDraw &draw) { return draw.occluder != nullptr; })) {
+            SDL_GPUDepthStencilTargetInfo depth{};
+            depth.texture = presenter->occlusion_depth;
+            depth.load_op = SDL_GPU_LOADOP_LOAD;
+            depth.store_op = SDL_GPU_STOREOP_STORE;
+            depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+            depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+            if (SDL_GPURenderPass *solid = SDL_BeginGPURenderPass(commands, nullptr, 0, &depth)) {
+                record(solid, true, static_cast<float>(presenter->occlusion_width) / mainWidth(presenter),
+                    static_cast<float>(presenter->occlusion_height) / mainHeight(presenter));
+                SDL_EndGPURenderPass(solid);
+                presenter->occlusion_drawn = true;
+            }
+        }
     } else {
         std::fprintf(stderr, "recomp d3d presenter: dropped %zu draws: %s\n",
             segment.draws.size(), SDL_GetError());
@@ -1907,6 +1950,211 @@ void clearTexture(RecompD3dPresenter *presenter, SDL_GPUTexture *color, const SD
     }
 }
 
+/* ---- Contact shadows -------------------------------------------------------- */
+
+constexpr SDL_GPUTextureFormat kOcclusionDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+
+/* ps_occlusion: how closely a point is stood over by what is near it, from the depth alone. Points are looked at in
+   pairs on opposite sides of the pixel, as in the Xtreme Beach Volleyball port's camera effects: in a crease both, or
+   one much more than the other is farther, are nearer than the pixel, while on a slope they cancel. That needs no
+   surface direction, which taken from the depth is each polygon's own and shows every one of them. The pairs turn from
+   pixel to pixel in a 4x4 pattern, which ps_blur then evens out without crossing an edge. Distances are the game's:
+   about a metre to the unit. */
+const char kOcclusionShader[] = R"(
+[[vk::binding(0, 2)]] Texture2D pixels : register(t0);
+[[vk::binding(0, 2)]] SamplerState pixel_sampler : register(s0);
+[[vk::binding(1, 2)]] Texture2D depths : register(t1);
+[[vk::binding(1, 2)]] SamplerState depth_sampler : register(s1);
+[[vk::binding(0, RECOMP_UNIFORM_SET)]] cbuffer Occlusion : register(b0) {
+    float4 size;   // width, height and one over each
+    float4 lens;   // x and y scale, z = lens.z w + lens.w
+    float4 view;   // the viewport's left, top, width, height, in parts of the target
+    float4 how;    // reach (units), strength, largest reach (pixels), depth of the darkening
+};
+void vs_main(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0) {
+    uv = float2((id << 1) & 2, id & 2);
+    pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float far_at(float2 uv) {
+    float z = depths.SampleLevel(depth_sampler, uv, 0).r - lens.z;
+    return z > 0.0005 ? lens.w / z : 160.0;
+}
+float4 ps_occlusion(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float w = far_at(uv);
+    float fade = 1 - smoothstep(9.0, 18.0, w);
+    if (fade <= 0) return 1;
+    float reach = min(how.x * lens.y * 0.5 * view.w * size.y / w, how.z);
+    if (reach < 2) return 1;
+    int2 cell = int2(pos.xy) & 3;
+    // (the 4x4 ordered pattern: each sixteenth of a turn once, neighbours far apart)
+    int o = cell.x ^ cell.y;
+    float turn = float(((o & 1) << 3) | ((cell.y & 1) << 2) | (o & 2) | ((cell.y & 2) >> 1)) / 16.0;
+    float sum = 0, across = reach * w * 2.0 / (lens.y * view.w * size.y);   // the reach, in units at this distance
+    for (int i = 0; i < 10; ++i) {
+        float part = (i + 0.5) / 10.0;
+        float a = 3.14159265 * (part * 7.0 + turn);
+        float2 step = float2(cos(a), sin(a)) * (part * reach + 1.0) * size.zw;
+        // (w / its own - 1: even along any flat surface, so the two sides of one cancel exactly)
+        float2 nearer = w * (w / float2(far_at(uv + step), far_at(uv - step)) - 1);
+        // What is much nearer is something else in front, not something resting here
+        nearer *= nearer > 0 ? saturate(1.3 - nearer / how.x) : 1;
+        // The angle the surface bends by here, the same from wherever it is seen (its depth alone rises far more where it
+        // is seen edge-on). Less than about 20 degrees is where two of the model's flat polygons meet, not a crease
+        float2 slope = atan(nearer / (part * across + 0.004));
+        float bend = slope.x + slope.y - 0.34;
+        sum += bend > 0 ? sin(min(bend, 1.5708)) * (1 - part * part) : 0;
+    }
+    float open = exp(-how.w * sum / 10.0);
+    return lerp(1, open, fade);
+}
+float4 ps_blur(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float w = far_at(uv), total = 0, weight = 0;
+    for (int y = -2; y < 2; ++y) for (int x = -2; x < 2; ++x) {
+        float2 at = uv + float2(x, y) * size.zw;
+        float k = max(0.0001, 1 - abs(far_at(at) - w) / (0.02 + 0.008 * w));
+        total += k * pixels.SampleLevel(pixel_sampler, at, 0).r;
+        weight += k;
+    }
+    return total / weight;
+}
+float4 ps_multiply(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float open = lerp(1, pixels.SampleLevel(pixel_sampler, uv, 0).r, how.y);
+    return float4(pow(open, float3(0.65, 1.0, 1.0)), 1);   // (a little warm: skin's own colour comes back into its creases)
+}
+)";
+
+bool createOcclusion(RecompD3dPresenter *presenter)
+{
+    if (presenter->occlusion_failed) return false;
+    if (presenter->occlusion_pipelines[2] != nullptr) return true;
+    /* About 1200 lines are plenty for what is blurred anyway: the frame's own size, or a whole part of it */
+    const uint32_t part = std::max(1u, (mainHeight(presenter) + 600u) / 1200u);
+    const uint32_t width = presenter->occlusion_width = std::max(1u, mainWidth(presenter) / part);
+    const uint32_t height = presenter->occlusion_height = std::max(1u, mainHeight(presenter) / part);
+    presenter->occlusion_depth = createTexture(presenter, SDL_GPU_TEXTURETYPE_2D, kOcclusionDepthFormat,
+        SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, width, height);
+    bool ready = presenter->occlusion_depth != nullptr;
+    for (SDL_GPUTexture *&texture : presenter->occlusion_targets) {
+        texture = createTexture(presenter, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREFORMAT_R8_UNORM,
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, width, height);
+        ready &= texture != nullptr;
+    }
+    const auto shader = [&](const char *entry, bool vertex) -> SDL_GPUShader * {
+        RecompCompiledShader compiled;
+        std::string error;
+        if (!recomp_shader_compile(kOcclusionShader, entry, vertex, presenter->shader_target, {}, compiled, error)) {
+            std::fprintf(stderr, "recomp d3d presenter: contact shadows compile %s: %s\n", entry, error.c_str());
+            return nullptr;
+        }
+        SDL_GPUShaderCreateInfo info{};
+        info.code = compiled.code.data();
+        info.code_size = compiled.code.size();
+        info.entrypoint = compiled.entry_point.c_str();
+        info.format = presenter->shader_format;
+        info.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+        info.num_samplers = vertex ? 0u : 2u;
+        info.num_uniform_buffers = vertex ? 0u : 1u;
+        return SDL_CreateGPUShader(presenter->device, &info);
+    };
+    static const char *const entries[3] = {"ps_occlusion", "ps_blur", "ps_multiply"};
+    for (unsigned pass = 0u; pass < 3u && ready; ++pass) {
+        SDL_GPUShader *vertex = shader("vs_main", true), *fragment = shader(entries[pass], false);
+        if (vertex != nullptr && fragment != nullptr) {
+            SDL_GPUColorTargetDescription color{};
+            color.format = pass < 2u ? SDL_GPU_TEXTUREFORMAT_R8_UNORM : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+            SDL_GPUGraphicsPipelineCreateInfo info{};
+            if (pass == 2u) {
+                color.blend_state.enable_blend = true;
+                color.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+                color.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
+                color.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+                color.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+                color.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+                color.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+                info.multisample_state.sample_count = presenter->msaa;
+            }
+            info.vertex_shader = vertex;
+            info.fragment_shader = fragment;
+            info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            info.target_info.color_target_descriptions = &color;
+            info.target_info.num_color_targets = 1u;
+            presenter->occlusion_pipelines[pass] = SDL_CreateGPUGraphicsPipeline(presenter->device, &info);
+        }
+        ready = presenter->occlusion_pipelines[pass] != nullptr;
+        if (vertex != nullptr) SDL_ReleaseGPUShader(presenter->device, vertex);
+        if (fragment != nullptr) SDL_ReleaseGPUShader(presenter->device, fragment);
+    }
+    presenter->occlusion_failed = !ready;
+    std::fprintf(stderr, "recomp d3d presenter: contact shadows %ux%u%s%s\n", width, height, ready ? "" : " unavailable: ",
+        ready ? "" : SDL_GetError());
+    return ready;
+}
+
+/* A new scene (the main depth cleared): its own depth cleared too, and the strength it is drawn at kept. */
+void beginOcclusion(RecompD3dPresenter *presenter, float z)
+{
+    presenter->occlusion_drawn = false;
+    presenter->occlusion = recomp_d3d_occlusion;
+    /* RECOMP_D3D_OCCLUSION_TEST=1, for pictures of one moment: frames in turn without it, with it, and it alone */
+    static const char *const test = std::getenv("RECOMP_D3D_OCCLUSION_TEST");
+    presenter->occlusion_alone = test != nullptr && presenter->present_count % 3u == 2u;
+    if (test != nullptr && presenter->present_count % 3u == 0u) presenter->occlusion = 0.0f;
+    if (presenter->occlusion <= 0.0f) return;
+    if (!createOcclusion(presenter)) {
+        presenter->occlusion = 0.0f;
+        return;
+    }
+    SDL_GPUDepthStencilTargetInfo depth{};
+    depth.texture = presenter->occlusion_depth;
+    depth.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth.clear_depth = z;
+    depth.store_op = SDL_GPU_STOREOP_STORE;
+    depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    if (SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commandBuffer(presenter), nullptr, 0, &depth))
+        SDL_EndGPURenderPass(pass);
+}
+
+/* The solid part of the scene is drawn and something see-through, a shadow or the readouts come next: darkens it. */
+void applyOcclusion(RecompD3dPresenter *presenter)
+{
+    flushSegment(presenter);
+    const float strength = presenter->occlusion;
+    presenter->occlusion = 0.0f;   // (once a scene)
+    if (!presenter->occlusion_drawn) return;
+    float uniforms[16] = {static_cast<float>(presenter->occlusion_width), static_cast<float>(presenter->occlusion_height),
+        1.0f / presenter->occlusion_width, 1.0f / presenter->occlusion_height};
+    std::memcpy(uniforms + 4, presenter->occlusion_lens, sizeof presenter->occlusion_lens);
+    std::memcpy(uniforms + 8, presenter->occlusion_view, sizeof presenter->occlusion_view);
+    uniforms[12] = 0.30f;
+    uniforms[13] = strength;
+    uniforms[14] = 0.15f * presenter->occlusion_height;
+    uniforms[15] = 2.2f;
+    SDL_GPUCommandBuffer *commands = commandBuffer(presenter);
+    SDL_GPUTexture *const targets[3] = {presenter->occlusion_targets[0], presenter->occlusion_targets[1], presenter->main_color};
+    for (unsigned pass = 0u; pass < 3u; ++pass) {
+        SDL_GPUColorTargetInfo target{};
+        target.texture = targets[pass];
+        target.load_op = pass < 2u ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
+        target.store_op = SDL_GPU_STOREOP_STORE;
+        if (pass == 2u && presenter->occlusion_alone) {
+            target.load_op = SDL_GPU_LOADOP_CLEAR;
+            target.clear_color = {1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        SDL_GPURenderPass *render = SDL_BeginGPURenderPass(commands, &target, 1, nullptr);
+        if (render == nullptr) return;
+        const SDL_GPUTextureSamplerBinding bindings[2] = {
+            {pass == 0u ? presenter->white_texture : targets[pass - 1u], pass == 2u ? presenter->filter_sampler : presenter->point_sampler},
+            {presenter->occlusion_depth, presenter->point_sampler}};
+        SDL_BindGPUGraphicsPipeline(render, presenter->occlusion_pipelines[pass]);
+        SDL_BindGPUFragmentSamplers(render, 0u, bindings, 2u);
+        SDL_PushGPUFragmentUniformData(commands, 0u, uniforms, sizeof uniforms);
+        SDL_DrawGPUPrimitives(render, 3u, 1u, 0u, 0u);
+        SDL_EndGPURenderPass(render);
+    }
+    presenter->main_resolved = presenter->main_resolve == presenter->main_color;
+}
+
 RecompD3dPresenterError submitClear(RecompD3dPresenter *presenter, const RecompD3dPresenterClearCommand &clear)
 {
     if ((clear.clear_depth && (!std::isfinite(clear.z) || clear.z < 0.0f || clear.z > 1.0f)) ||
@@ -1933,6 +2181,8 @@ RecompD3dPresenterError submitClear(RecompD3dPresenter *presenter, const RecompD
             clear.clear_depth ? &z : nullptr, clear.clear_stencil ? &stencil : nullptr);
     }
     if (clear.clear_color) markWritten(presenter, bound);
+    if (clear.clear_depth && depth == presenter->main_depth && bound.color == presenter->main_color)
+        beginOcclusion(presenter, z);
     presenter->last_bound = bound;
     return RECOMP_D3D_PRESENTER_OK;
 }
@@ -2007,11 +2257,12 @@ struct DrawBindings {
 
 void queueDraw(RecompD3dPresenter *presenter, SDL_GPUGraphicsPipeline *pipeline, const void *vertices,
     uint32_t vertex_bytes, const void *indices, uint32_t index_count, const float *constants,
-    bool program, const DrawBindings &bindings, uint8_t stencil_ref)
+    bool program, const DrawBindings &bindings, uint8_t stencil_ref, SDL_GPUGraphicsPipeline *occluder = nullptr)
 {
     Segment &segment = presenter->segment;
     QueuedDraw queued;
     queued.pipeline = pipeline;
+    queued.occluder = occluder;
     queued.vertex_offset = appendSegment(presenter, segment.vertex_data, presenter->vertex_transfer,
         presenter->vertex_capacity, presenter->vertex_used, vertices, vertex_bytes);
     queued.index_offset = appendSegment(presenter, segment.index_data, presenter->index_transfer,
@@ -2137,6 +2388,41 @@ RecompD3dPresenterError unsupportedDraw(int line)
 {
     std::fprintf(stderr, "recomp d3d presenter: draw unsupported (d3d_presenter_sdl_gpu.cpp:%d)\n", line);
     return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+}
+
+/* What a solid draw of the scene is drawn into the occlusion depth with, or null for one that has no place there. */
+SDL_GPUGraphicsPipeline *occluderPipeline(RecompD3dPresenter *presenter, const RecompD3dDrawShaderKey &shader_key,
+    const PipelineState &drawn, const BoundTarget &bound, const DrawBindings &bindings)
+{
+    const RecompD3dPresenterDrawCommand &draw = *drawn.draw;
+    const float *m = draw.transform;
+    const float w = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    if (draw.program_count != 0u || !draw.has_transform || w <= 0.0f || bound.guest_width == 0u) return nullptr;
+    PipelineState state = drawn;
+    if (shader_key.scaled_depth_bias) {
+        RecompD3dDrawShaderKey plain = shader_key;
+        plain.scaled_depth_bias = plain.sample_depth_bias = false;
+        state.shaders = lookupShaders(presenter, plain, false);
+        if (state.shaders.vertex == nullptr) return nullptr;
+        state.slope_bias = draw.slope_scaled_depth_bias;
+    }
+    RecompD3dPresenterDrawCommand solid = draw;
+    solid.depth.stencil_enable = false;
+    solid.blend.blend_enable = false;
+    state.draw = &solid;
+    state.color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    state.depth_format = kOcclusionDepthFormat;
+    state.samples = SDL_GPU_SAMPLECOUNT_1;
+    float *lens = presenter->occlusion_lens;
+    lens[0] = std::sqrt((m[0] * m[0] + m[4] * m[4] + m[8] * m[8]) / w);
+    lens[1] = std::sqrt((m[1] * m[1] + m[5] * m[5] + m[9] * m[9]) / w);
+    lens[2] = (m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / w;
+    lens[3] = m[14] - lens[2] * m[15];
+    presenter->occlusion_view[0] = bindings.viewport.x / bound.host_width;
+    presenter->occlusion_view[1] = bindings.viewport.y / bound.host_height;
+    presenter->occlusion_view[2] = bindings.viewport.w / bound.host_width;
+    presenter->occlusion_view[3] = bindings.viewport.h / bound.host_height;
+    return lookupPipeline(presenter, state);
 }
 
 RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3dPresenterDrawCommand &draw)
@@ -2487,6 +2773,16 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
             static_cast<float>(bound.host_height), 0.0f, 1.0f};
     bindings.scissor = scissor;
 
+    SDL_GPUGraphicsPipeline *occluder = nullptr;
+    if (presenter->occlusion > 0.0f && bound.color == presenter->main_color && bound.depth == presenter->main_depth) {
+        const bool solid = draw.depth.depth_test_enable && draw.depth.depth_write_enable;
+        if (solid) occluder = occluderPipeline(presenter, shader_key, state, bound, bindings);
+        else if (draw.blend.blend_enable &&
+            (presenter->occlusion_drawn || std::any_of(presenter->segment.draws.begin(), presenter->segment.draws.end(),
+                [](const QueuedDraw &queued) { return queued.occluder != nullptr; })))
+            applyOcclusion(presenter);
+    }
+
     /* An open visibility test counts this draw's passing samples first, before
        its own depth writes, into the test's counting target. */
     if (presenter->visibility_open && prepareCount(presenter, bound)) {
@@ -2505,7 +2801,7 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
         }
     }
     queueDraw(presenter, pipeline, vertices, vertex_bytes, indices, index_count, constants,
-        draw.program_count != 0u, bindings, static_cast<uint8_t>(draw.depth.stencil_ref));
+        draw.program_count != 0u, bindings, static_cast<uint8_t>(draw.depth.stencil_ref), occluder);
     markWritten(presenter, bound);
     presenter->last_bound = bound;
     ++presenter->draw_count;
@@ -3401,6 +3697,12 @@ void releasePresenter(RecompD3dPresenter *presenter)
     if (presenter->gamma_pipeline != nullptr) SDL_ReleaseGPUGraphicsPipeline(presenter->device, presenter->gamma_pipeline);
     for (SDL_GPUGraphicsPipeline *pipeline : presenter->smaa_pipelines) {
         if (pipeline != nullptr) SDL_ReleaseGPUGraphicsPipeline(presenter->device, pipeline);
+    }
+    for (SDL_GPUGraphicsPipeline *pipeline : presenter->occlusion_pipelines) {
+        if (pipeline != nullptr) SDL_ReleaseGPUGraphicsPipeline(presenter->device, pipeline);
+    }
+    for (SDL_GPUTexture *texture : {presenter->occlusion_depth, presenter->occlusion_targets[0], presenter->occlusion_targets[1]}) {
+        if (texture != nullptr) SDL_ReleaseGPUTexture(presenter->device, texture);
     }
     for (SDL_GPUTexture *texture : presenter->smaa_textures) {
         if (texture != nullptr) SDL_ReleaseGPUTexture(presenter->device, texture);

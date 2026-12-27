@@ -82,6 +82,9 @@ typedef struct RecompD3dDirectionalLighting {
     bool enabled;
     bool normalize;
     bool stage_mode;
+    /* A fighter's points: skin among them may be shaded per pixel (recomp_d3d_skin). */
+    bool skin;
+    float eye[4];   /* (then the eye, in the lights' space) */
     uint32_t count;
     float normal_transforms[4][16];
     float ambient_emissive[4];

@@ -24,7 +24,23 @@
    and its fog (20, general_fog). */
 constexpr uint32_t kRecompD3dPixelConstantsFloat = 140u + 192u * 4u + 512u + 4u;
 constexpr uint32_t kRecompD3dGeneralLightingFloat = kRecompD3dPixelConstantsFloat + 96u;
-constexpr uint32_t kRecompD3dDrawConstantFloats = kRecompD3dGeneralLightingFloat + 36u;
+constexpr uint32_t kRecompD3dClothFloat = kRecompD3dGeneralLightingFloat + 36u;
+constexpr uint32_t kRecompD3dSkinFloat = kRecompD3dClothFloat + 64u;
+constexpr uint32_t kRecompD3dDrawConstantFloats = kRecompD3dSkinFloat + 8u;
+
+/* Colours for points the host has marked: a vertex colour of 0xFED8D8D8 with a number 0 to 15 in the low two bits of red
+   and of green. What is read of texture 0 there takes recomp_d3d_cloth[number]: all 0, as it is; w above 0, xyz for a
+   texture whose own lightness is w; w below 0, the hue turned (x cosine, y sine), saturation z and lightness -w. */
+extern "C" float recomp_d3d_cloth[16][4];
+
+/* Skin on the draws marked so (directional.skin), lit per pixel: how much reddened light the shadow's edge gains, and
+   how strong a soft highlight is, 0 to 1 each; both 0 is off. Skin is a vertex alpha of 0xFD, or for one of 0xFF what
+   looks like it in the texture. */
+extern "C" float recomp_d3d_skin[2];
+
+/* Contact shadows: how strongly the scene darkens where things stand close together, 0 off to 1. The SDL_GPU presenter
+   draws them, between the scene's solid draws and what is blended over them. */
+extern "C" float recomp_d3d_occlusion;
 
 /* Every FVF seen across all logged runs (14). Compiling them at boot keeps
    first use of each scene from stalling ~85 ms per shader. */
