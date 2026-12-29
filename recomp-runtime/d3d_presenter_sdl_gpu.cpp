@@ -3489,6 +3489,7 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
         uint32_t width, height;
         const char *path;
     } shaded_shot{};
+    recomp_display_phase_acquire();
     if (SDL_WaitAndAcquireGPUSwapchainTexture(commands, presenter->window, &swapchain, &swap_width, &swap_height) &&
         swapchain != nullptr && swap_width != 0u && swap_height != 0u) {
         // The window keeps the guest aspect; the rest of the swapchain is black.
@@ -4310,6 +4311,7 @@ RecompD3dPresenterError d3d_backend_show_image(RecompD3dPresenter *presenter,
     }
     SDL_GPUTexture *swapchain = nullptr;
     Uint32 swap_width = 0u, swap_height = 0u;
+    recomp_display_phase_acquire();
     if (SDL_WaitAndAcquireGPUSwapchainTexture(commands, presenter->window, &swapchain, &swap_width, &swap_height) &&
         swapchain != nullptr && swap_width != 0u && swap_height != 0u) {
         // As submitPresent places the game's frames: the guest aspect, black around it.

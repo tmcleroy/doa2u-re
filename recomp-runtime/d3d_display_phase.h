@@ -13,6 +13,8 @@
 
 // The window whose display to follow (again when the window moves to another display).
 void recomp_display_phase_follow(SDL_Window *window);
+// Before each wait for a swapchain texture: SDL reuses the frame before last there, which must be done with here.
+void recomp_display_phase_acquire(void);
 // Submits a frame's last command buffer; true when it was submitted here (else submit it as usual).
 bool recomp_display_phase_submit(SDL_GPUDevice *device, SDL_GPUCommandBuffer *commands);
 // Before the device goes: waits for the frames handed over and stops. False when the driver never finished one: the

@@ -27,6 +27,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -70,7 +71,19 @@ std::atomic<int64_t> period_ns{0};
 
 std::mutex queue_lock;
 std::condition_variable queue_changed;
-std::deque<std::pair<SDL_GPUDevice *, SDL_GPUFence *>> fences;
+// A frame handed over: its fence, and which swapchain texture (counted from 1) it was drawn for.
+struct Frame {
+    SDL_GPUDevice *device;
+    SDL_GPUFence *fence;
+    uint64_t acquire;
+};
+/* SDL 3.4.16's Metal fence drops the frame's command buffer at any release, though another thread be waiting on it: that
+   wait then never ends (seen as a stuck present, and as a game that hung on quitting). So the presenter's thread alone
+   releases the fences here, once the waiter is through with them (`finished`), and SDL gets to reuse a frame (at the
+   swapchain's next texture but one) only after that. */
+std::deque<Frame> fences;                // the waiter's; the first stays until its wait is over
+std::vector<Frame> finished;
+uint64_t acquires;
 std::thread waiter;
 bool stopping;
 bool waiter_done;
@@ -148,7 +161,7 @@ void frameEnded(int64_t end_ns)
 void waitForFrames()
 {
     for (;;) {
-        std::pair<SDL_GPUDevice *, SDL_GPUFence *> next;
+        Frame next;
         {
             std::unique_lock<std::mutex> lock(queue_lock);
             queue_changed.wait(lock, [] { return stopping || !fences.empty(); });
@@ -158,17 +171,37 @@ void waitForFrames()
                 return;
             }
             next = fences.front();
-            fences.pop_front();
         }
-        SDL_WaitForGPUFences(next.first, true, &next.second, 1u);
+        SDL_WaitForGPUFences(next.device, true, &next.fence, 1u);
         if (abandoned.load()) return; // (the program is ending: nothing here may be used any more)
         const int64_t ended = hostNs(mach_absolute_time());
-        SDL_ReleaseGPUFence(next.first, next.second);
+        {
+            std::lock_guard<std::mutex> lock(queue_lock);
+            fences.pop_front();
+            finished.push_back(next);
+            queue_changed.notify_all();
+        }
         frameEnded(ended);
     }
 }
 
+// The presenter's thread, holding `lock`.
+void releaseFinished()
+{
+    for (const Frame &frame : finished) SDL_ReleaseGPUFence(frame.device, frame.fence);
+    finished.clear();
+}
+
 } // namespace
+
+void recomp_display_phase_acquire(void)
+{
+    ++acquires;
+    if (!waiter.joinable()) return;
+    std::unique_lock<std::mutex> lock(queue_lock);
+    queue_changed.wait(lock, [] { return fences.empty() || fences.front().acquire + 1u >= acquires; });
+    releaseFinished();
+}
 
 void recomp_display_phase_follow(SDL_Window *window)
 {
@@ -208,10 +241,11 @@ bool recomp_display_phase_submit(SDL_GPUDevice *device, SDL_GPUCommandBuffer *co
     if (display_link == nullptr || !waiter.joinable() ||
         refreshesPerFrame(period_ns.load(std::memory_order_relaxed)) == 0) return false;
     SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
+    std::lock_guard<std::mutex> lock(queue_lock);
+    releaseFinished();
     if (fence != nullptr) {
-        std::lock_guard<std::mutex> lock(queue_lock);
-        fences.emplace_back(device, fence);
-        queue_changed.notify_one();
+        fences.push_back({device, fence, acquires});
+        queue_changed.notify_all();
     }
     return true;
 }
@@ -229,6 +263,7 @@ bool recomp_display_phase_stop(void)
         }
         if (ended) {
             waiter.join();
+            releaseFinished();
         } else {
             std::fputs("recomp display phase: the last frame never finished; quitting without it\n", stderr);
             abandoned.store(true);
@@ -248,6 +283,7 @@ bool recomp_display_phase_stop(void)
 
 #else
 
+void recomp_display_phase_acquire(void) {}
 void recomp_display_phase_follow(SDL_Window *) {}
 bool recomp_display_phase_submit(SDL_GPUDevice *, SDL_GPUCommandBuffer *) { return false; }
 bool recomp_display_phase_stop(void) { return true; }
