@@ -928,7 +928,9 @@ static int try_open_host_file(
     /* Preserve requested read rights without granting untracked data writes. */
     DWORD host_access = metadata_open
         ? desired_access & (GENERIC_READ | FILE_GENERIC_READ) : GENERIC_READ;
-    DWORD host_share = profile_path ? (share_access & 7u) | FILE_SHARE_READ : FILE_SHARE_READ;
+    /* A disc's file is only read through this, but the port may write to one standing in for it while the game has it
+       open (a costume put in a copy of root.olk): Windows refuses that unless this handle shares writing. */
+    DWORD host_share = profile_path ? (share_access & 7u) | FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE;
 
     if ((desired_access & DELETE) != 0u && profile_path) {
         host_access |= DELETE;

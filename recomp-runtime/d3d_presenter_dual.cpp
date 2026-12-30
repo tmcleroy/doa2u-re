@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* Windows with both presenters (RECOMP_WINDOWS_D3D11 beside RECOMP_WINDOWS_SDL_GPU): the SDL_GPU one (Vulkan) and
    Direct3D 11, each drawing into an SDL window, one chosen as the presenter is made. RECOMP_D3D_RENDERER=d3d11 asks
-   for Direct3D 11 (a launcher's Renderer setting sets it); anything else, or Direct3D 11 failing to start, gives
-   SDL_GPU. The frontend (d3d_presenter_inline.cpp) calls d3d_backend_* as with one presenter; here each goes to the
-   chosen one, d3d_presenter_d3d11.cpp's built as d3d11_backend_* and d3d_presenter_sdl_gpu.cpp's as
+   for Direct3D 11 (a launcher's Renderer setting sets it), anything else for SDL_GPU; when the one asked for fails to
+   start, the other is tried. The frontend (d3d_presenter_inline.cpp) calls d3d_backend_* as with one presenter; here
+   each goes to the chosen one, d3d_presenter_d3d11.cpp's built as d3d11_backend_* and d3d_presenter_sdl_gpu.cpp's as
    sdlgpu_backend_* (CMakeLists.txt renames them, and Direct3D 11's presenter type, so the two never meet). */
 #include "d3d_presenter_backend.h"
 
@@ -45,24 +45,35 @@ bool d3d11Asked()
     return renderer != nullptr && (std::strcmp(renderer, "d3d11") == 0 || std::strcmp(renderer, "direct3d11") == 0);
 }
 
+RecompD3dPresenterError createD3d11(const RecompD3dPresenterConfig *config, RecompD3dPresenter **presenter)
+{
+    if (presenter == nullptr || *presenter != nullptr) return RECOMP_D3D_PRESENTER_INVALID_ARGUMENT;
+    RecompD3d11Presenter *made = nullptr;
+    const RecompD3dPresenterError error = d3d11_backend_create(config, &made);
+    if (error != RECOMP_D3D_PRESENTER_OK) return error;
+    direct3d11 = true;
+    *presenter = reinterpret_cast<RecompD3dPresenter *>(made);
+    std::fprintf(stderr, "recomp d3d presenter: renderer direct3d11\n");
+    return error;
+}
+
 } // namespace
 
 RecompD3dPresenterError d3d_backend_create(const RecompD3dPresenterConfig *config, RecompD3dPresenter **presenter)
 {
     direct3d11 = false;
-    if (d3d11Asked() && presenter != nullptr && *presenter == nullptr) {
-        RecompD3d11Presenter *made = nullptr;
-        const RecompD3dPresenterError error = d3d11_backend_create(config, &made);
-        if (error == RECOMP_D3D_PRESENTER_OK) {
-            direct3d11 = true;
-            *presenter = reinterpret_cast<RecompD3dPresenter *>(made);
-            std::fprintf(stderr, "recomp d3d presenter: renderer direct3d11\n");
-            return error;
-        }
+    const bool asked = d3d11Asked();
+    if (asked) {
+        const RecompD3dPresenterError error = createD3d11(config, presenter);
+        if (error == RECOMP_D3D_PRESENTER_OK) return error;
         std::fprintf(stderr, "recomp d3d presenter: direct3d11 failed to start (error %d); using vulkan\n",
             static_cast<int>(error));
     }
-    return sdlgpu_backend_create(config, presenter);
+    const RecompD3dPresenterError error = sdlgpu_backend_create(config, presenter);
+    if (error == RECOMP_D3D_PRESENTER_OK || asked) return error;
+    std::fprintf(stderr, "recomp d3d presenter: vulkan failed to start (error %d); using direct3d11\n",
+        static_cast<int>(error));
+    return createD3d11(config, presenter) == RECOMP_D3D_PRESENTER_OK ? RECOMP_D3D_PRESENTER_OK : error;
 }
 
 RecompD3dPresenterError d3d_backend_submit(RecompD3dPresenter *presenter, const RecompD3dPresenterCommand *command)
